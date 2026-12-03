@@ -184,6 +184,27 @@ def main():
     check(st["status"] == "done" and st["result"]["part2"]["attempt"] == 2, "часть 2 переделана, итог без обрезанной реплики")
     check(st["result"]["words"][-1]["end"] <= 20.0, f"последнее слово кончается до 20 с ({st['result']['words'][-1]['end']} с)")
 
+    print("4в. задание из папки истории в хранилище (job_key)")
+    folder = TMP / "out" / "studio" / "stories" / "st_folder_1"
+    folder.mkdir(parents=True)
+    for name in ("start1.jpg", "start2.jpg"):
+        (folder / name).write_bytes(base64.b64decode(png_b64()))
+    fj = job("ignored")
+    for n in (1, 2):
+        fj[f"part{n}"].pop("image_b64")
+        fj[f"part{n}"]["image"] = f"start{n}.jpg"
+    (folder / "job.json").write_text(json.dumps(fj, ensure_ascii=False), encoding="utf-8")
+    r = requests.post(f"{API}/jobs", headers=AUTH, json={"story_id": "st_folder_1", "job_key": "studio/stories/st_folder_1/missing.json"})
+    check(r.status_code == 400, f"нет job.json в хранилище — 400: {r.json()}")
+    r = requests.post(f"{API}/jobs", headers=AUTH, json={"story_id": "st_folder_1", "job_key": "studio/stories/st_folder_1/job.json"})
+    check(r.status_code == 202, f"задание из папки принято: {r.json()}")
+    st, _ = wait_done(r.json()["job_id"])
+    check(st["status"] == "done" and st["result"]["key"] == "studio/stories/st_folder_1/raw.mp4", f"ролик лёг в ту же папку: {st.get('error') or st['result']['key']}")
+    time.sleep(0.5)
+    res_file = json.loads((folder / "result.json").read_text(encoding="utf-8"))
+    check((folder / "raw.mp4").exists() and res_file["status"] == "done" and res_file["result"]["duration"] == st["result"]["duration"]
+          and len(res_file["result"]["words"]) > 0, "result.json в папке: статус, длительность, слова")
+
     print("5. задания на томе переживают перезапуск воркера")
     mgr2 = app.JobManager(None, None)
     check(job_id in mgr2.jobs and mgr2.jobs[job_id]["status"] == "done", "задание восстановлено из файла")

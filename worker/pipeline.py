@@ -35,8 +35,10 @@ def validate(job: dict) -> dict:
         prompt = part.get("prompt", "")
         if "integrated_multimodal_description:" not in prompt:
             raise JobError(f"part{n}.prompt не в формате H3 (нет integrated_multimodal_description:)")
-        if n == 1 and not (part.get("image_url") or part.get("image_b64")):
-            raise JobError("нет part1.image_url")
+        if part.get("image") and not job.get("folder"):
+            raise JobError(f"part{n}.image работает только с job_key (папка истории в хранилище)")
+        if n == 1 and not has_image(part):
+            raise JobError("нет картинки части 1 (image, image_url или image_b64)")
         part.setdefault("frames", DEFAULTS[n][0])
         part.setdefault("seconds", DEFAULTS[n][1])
     for ln in job["lines"]:
@@ -45,20 +47,59 @@ def validate(job: dict) -> dict:
     return job
 
 
+def has_image(part: dict) -> bool:
+    return bool(part.get("image") or part.get("image_url") or part.get("image_b64"))
+
+
+def load_from_storage(story_id, job_key: str) -> dict:
+    """Задание из папки истории: <папка>/job.json; картинки — файлы в той же папке (поле image)."""
+    import json
+    import tempfile
+    if not job_key.endswith(".json") or ".." in job_key:
+        raise JobError("job_key должен указывать на job.json в хранилище")
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            path = storage.download(job_key, Path(tmp) / "job.json")
+            job = json.loads(path.read_text(encoding="utf-8"))
+        except storage.StorageError as e:
+            raise JobError(str(e))
+        except ValueError as e:
+            raise JobError(f"job.json не читается: {e}")
+    if not isinstance(job, dict):
+        raise JobError("job.json должен быть JSON-объектом")
+    job["folder"] = job_key.rsplit("/", 1)[0] if "/" in job_key else ""
+    job["job_key"] = job_key
+    if story_id:
+        job["story_id"] = story_id
+    return job
+
+
+def write_result(job: dict) -> None:
+    """result.json в папке истории: по нему движок узнаёт итог, даже если под уже удалён."""
+    import json
+    if not job.get("folder"):
+        return
+    data = {k: job.get(k) for k in ("story_id", "job_id", "status", "result", "error", "started", "finished")}
+    try:
+        storage.put_text(f"{job['folder']}/result.json", json.dumps(data, ensure_ascii=False))
+    except Exception as e:
+        log.error("result.json не записан: %s", e)
+
+
 def process(job: dict, report, comfy, comfy_proc) -> dict:
     t0 = time.time()
     work = config.WORK_DIR / job["job_id"]
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     try:
-        img1 = media.prepare_image(_fetch_image(job["part1"], work / "src1"), work / "start1.png")
+        img1 = media.prepare_image(_fetch_image(job, 1, work / "src1"), work / "start1.png")
         clip1, meta1 = _make_part(1, job, img1, work, report, comfy, comfy_proc)
 
-        continues = not (job["part2"].get("image_url") or job["part2"].get("image_b64"))
+        continues = not has_image(job["part2"])
         if continues:
             img2 = media.last_frame(clip1, work / "start2.png")
         else:
-            img2 = media.prepare_image(_fetch_image(job["part2"], work / "src2"), work / "start2.png")
+            img2 = media.prepare_image(_fetch_image(job, 2, work / "src2"), work / "start2.png")
         # часть 2 в итоговом ролике обрезается на 20,00 с — речь должна закончиться раньше
         offset = media.probe(clip1)["video_duration"] - (1 / config.FPS if continues else 0)
         speech_until = config.TOTAL_SECONDS - offset + (1 / config.FPS if continues else 0) - 0.05
@@ -79,7 +120,7 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
         all_text = " ".join(ln["text"] for ln in job["lines"])
 
         report(stage="uploading")
-        key = job.get("key") or f"{config.R2_PREFIX}/{job['story_id']}.mp4"
+        key = f"{job['folder']}/raw.mp4" if job.get("folder") else (job.get("key") or f"{config.R2_PREFIX}/{job['story_id']}.mp4")
         up = storage.upload(final, key)
         info = media.probe(final)
         return {
@@ -94,7 +135,16 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _fetch_image(part: dict, dst: Path) -> Path:
+def _fetch_image(job: dict, n: int, dst: Path) -> Path:
+    part = job[f"part{n}"]
+    if part.get("image"):
+        name = str(part["image"])
+        if "/" in name or ".." in name:
+            raise JobError(f"part{n}.image — имя файла в папке истории, без пути")
+        try:
+            return storage.download(f"{job['folder']}/{name}", dst)
+        except storage.StorageError as e:
+            raise JobError(str(e))
     if part.get("image_b64"):
         dst.write_bytes(base64.b64decode(part["image_b64"]))
         return dst

@@ -6,6 +6,7 @@
   python tools/studio.py health
   python tools/studio.py workflow fasth3 fasth3_api.json
   python tools/studio.py send examples/pharmacy/job.json
+  python tools/studio.py start <story_id> studio/stories/<story_id>/job.json   (папка истории уже в R2)
   python tools/studio.py status <job_id>
 
 В job.json вместо image_url можно указать image_path — картинка с вашего компьютера уйдёт внутри задания.
@@ -68,8 +69,10 @@ def main():
         print(code, json.dumps(resp, ensure_ascii=False, indent=2))
     elif cmd == "status":
         print(json.dumps(call("GET", f"/jobs/{sys.argv[2]}")[1], ensure_ascii=False, indent=2))
-    elif cmd == "send":
-        code, resp = call("POST", "/jobs", load_job(sys.argv[2]))
+    elif cmd in ("send", "start"):
+        # start <story_id> <job_key> — задание из папки истории в R2 (job.json + картинки уже там)
+        body = {"story_id": sys.argv[2], "job_key": sys.argv[3]} if cmd == "start" else load_job(sys.argv[2])
+        code, resp = call("POST", "/jobs", body)
         print(code, resp)
         if code not in (200, 202):
             sys.exit(1)

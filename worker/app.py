@@ -48,6 +48,9 @@ class JobManager:
         tmp.replace(self._path(job["job_id"]))
 
     def _restore(self):
+        for old in config.JOBS_DIR.glob("*.json"):  # файлы заданий старше 7 дней не нужны
+            if time.time() - old.stat().st_mtime > 7 * 86400:
+                old.unlink(missing_ok=True)
         for p in sorted(config.JOBS_DIR.glob("*.json"), key=lambda x: x.stat().st_mtime):
             try:
                 job = json.loads(p.read_text())
@@ -62,6 +65,12 @@ class JobManager:
 
     # --- API ---
     def submit(self, data: dict):
+        if isinstance(data, dict) and data.get("job_key") and "part1" not in data:
+            sid = data.get("story_id")
+            old = self.by_story.get(sid) if sid else None
+            if old and self.jobs[old]["status"] != "failed":
+                return self.jobs[old], False  # повтор: не читаем хранилище заново
+            data = pipeline.load_from_storage(sid, data["job_key"])
         job = pipeline.validate(data)
         with self.lock:
             old = self.by_story.get(job["story_id"])
@@ -115,6 +124,7 @@ class JobManager:
                 job.update(status="failed", stage="failed", error={"message": str(e)[:2000], "type": type(e).__name__})
             job["finished"] = time.time()
             self._save(job)
+            pipeline.write_result(job)
             self.running = None
             self.last_activity = time.time()
 

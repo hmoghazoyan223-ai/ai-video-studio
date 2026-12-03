@@ -1,5 +1,5 @@
 {
-  "story_id": "test_005",
+  "story_id": "test_006",
   "language": "Russian",
   "part1": {"prompt_file": "part1_prompt.txt", "image_path": "start1.jpg", "frames": 362, "seconds": 15},
   "part2": {"prompt_file": "part2_prompt.txt", "image_path": "start2.jpg", "frames": 124, "seconds": 5}

@@ -119,6 +119,16 @@ python tools/studio.py health
 | `PUT /workflows/{fasth3,h3_full}` | загрузить воркфлоу ComfyUI в формате API |
 
 Все запросы, кроме `/health`, отправляются с `Authorization: Bearer <STUDIO_TOKEN>`.
+
+**Задание из папки истории в R2 (основной способ для движка).** Движок кладёт в бакет папку:
+```
+studio/stories/<story_id>/job.json     промпты, реплики; картинки указаны именами файлов: "image": "start1.jpg"
+studio/stories/<story_id>/start1.jpg
+studio/stories/<story_id>/start2.jpg
+```
+и отправляет `POST /jobs` с телом `{"story_id": "<story_id>", "job_key": "studio/stories/<story_id>/job.json"}`.
+Воркер сам читает папку и кладёт в неё же `raw.mp4` и `result.json` (статус, время слов, seed, попытки, ошибка).
+Запросы через прокси RunPod должны идти со своим `User-Agent`, иначе Cloudflare отвечает 403 (код 1010).
 Пример задания — `examples/pharmacy/job.json`. Движок вместо `image_path` передаёт `image_url`.
 
 `result`: `video_url`, `key`, `duration` (20.0), `width`/`height` (720/1280), `part1`/`part2`
