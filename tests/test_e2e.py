@@ -20,7 +20,7 @@ os.environ.update({
     "STUDIO_DIR": str(TMP / "studio"), "WORK_DIR": str(TMP / "work"), "LOG_DIR": str(TMP / "logs"),
     "COMFY_MANAGED": "0", "COMFY_URL": "http://127.0.0.1:18188", "STORAGE": "local",
     "LOCAL_STORAGE_DIR": str(TMP / "out"), "STUDIO_TOKEN": "test-token", "WHISPER_MODEL": str(TMP / "whisper"),
-    "STUDIO_PORT": "18000", "FAIL_FIRST": "1", "SELF_DELETE": "0",
+    "STUDIO_PORT": "18000", "BUILTIN_WORKFLOWS": str(TMP / "no_builtin"), "FAIL_FIRST": "1", "SELF_DELETE": "0",
 })
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))

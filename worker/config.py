@@ -21,7 +21,8 @@ COMFY_PUBLIC = os.environ.get("COMFY_PUBLIC", "0") == "1"  # открыть ин
 COMFY_MANAGED = os.environ.get("COMFY_MANAGED", "1") == "1"  # воркер сам запускает ComfyUI
 
 STUDIO_DIR = Path(os.environ.get("STUDIO_DIR", "/workspace/studio"))
-WORKFLOW_DIRS = [STUDIO_DIR / "workflows", Path(__file__).resolve().parent.parent / "workflows"]
+BUILTIN_WORKFLOWS = Path(os.environ.get("BUILTIN_WORKFLOWS", Path(__file__).resolve().parent.parent / "workflows"))
+WORKFLOW_DIRS = [STUDIO_DIR / "workflows", BUILTIN_WORKFLOWS]
 JOBS_DIR = STUDIO_DIR / "jobs"
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp/studio"))
 LOG_DIR = Path(os.environ.get("LOG_DIR", "/workspace/logs"))
