@@ -62,10 +62,22 @@ def _model():
         return _whisper
 
 
+def _audio_16k(path: Path):
+    """Звук клипа как массив float32 16 кГц моно. Декодирует ffmpeg, а не PyAV:
+    версия PyAV из ComfyUI несовместима с декодером faster-whisper."""
+    import subprocess
+    import numpy as np
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(path), "-vn",
+                        "-ac", "1", "-ar", "16000", "-f", "f32le", "-"], capture_output=True)
+    if p.returncode != 0:
+        raise media.MediaError(f"ffmpeg (звук): {p.stderr.decode(errors='replace')[-500:]}")
+    return np.frombuffer(p.stdout, dtype=np.float32)
+
+
 def transcribe(path: Path, language: str) -> list:
     """Слова со временем: [{"w": "Вы", "start": 0.42, "end": 0.58}, ...]"""
     lang = config.LANG_CODES.get(language.strip().lower(), language.strip().lower()[:2])
-    segments, _ = _model().transcribe(str(path), language=lang, word_timestamps=True, vad_filter=False, beam_size=5)
+    segments, _ = _model().transcribe(_audio_16k(path), language=lang, word_timestamps=True, vad_filter=False, beam_size=5)
     words = []
     for seg in segments:
         for w in seg.words or []:
