@@ -170,9 +170,10 @@ def make_handler(mgr: JobManager):
 
         def _body(self):
             n = int(self.headers.get("Content-Length", 0))
-            if n > 20 * 1024 * 1024:
-                raise ValueError("тело запроса больше 20 МБ")
-            return json.loads(self.rfile.read(n) or b"{}")
+            data = self.rfile.read(n)  # читаем целиком, иначе клиент увидит обрыв связи вместо ответа
+            if n > 40 * 1024 * 1024:
+                raise ValueError("задание больше 40 МБ: уменьшите картинки (воркеру нужен кадр 768×1376) или передайте image_url")
+            return json.loads(data or b"{}")
 
         def do_GET(self):
             if self.path == "/health":

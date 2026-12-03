@@ -30,7 +30,7 @@ def base_url():
 def call(method, path, data=None):
     req = urllib.request.Request(base_url() + path, method=method,
                                  data=json.dumps(data).encode() if data is not None else None,
-                                 headers={"Content-Type": "application/json",
+                                 headers={"Content-Type": "application/json", "User-Agent": "ai-video-studio/1.0",
                                           "Authorization": f"Bearer {os.environ.get('STUDIO_TOKEN', '')}"})
     try:
         with urllib.request.urlopen(req, timeout=90) as r:

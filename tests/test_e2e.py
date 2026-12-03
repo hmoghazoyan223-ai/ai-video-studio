@@ -188,6 +188,17 @@ def main():
     mgr2 = app.JobManager(None, None)
     check(job_id in mgr2.jobs and mgr2.jobs[job_id]["status"] == "done", "задание восстановлено из файла")
 
+    print("5б. настоящий экспорт шаблона FastH3 (длительность в узле Float (duration))")
+    from worker import workflows
+    real = workflows.unwrap(json.loads((ROOT / "tests/real_fasth3_template_api.json").read_text(encoding="utf-8")))
+    m = workflows.detect(real)
+    check(m.get("duration") == ["105:111", "value"] and m.get("megapixels") == ["142", "megapixels"]
+          and m.get("prompt") == ["105:104", "prompt"] and m.get("seed") == ["105:15", "noise_seed"]
+          and m.get("image") == ["136", "image"], f"поля найдены: {m}")
+    f = workflows.fill(real, m, prompt="P", image="x.png", frames=362, seconds=15.0, seed=7)
+    check(f["105:111"]["inputs"]["value"] == 15.0 and f["142"]["inputs"]["megapixels"] == 1.06
+          and f["105:104"]["inputs"]["prompt"] == "P", "длительность 15 с, мегапиксели 1.06, промпт подставлены")
+
     print("6. нормализация речи: ударения, ё, регистр, пунктуация")
     check(checks.speech_match("Вы правда меня не узнаёте?", [{"w": "вы"}, {"w": "пра́вда"}, {"w": "меня"}, {"w": "не"}, {"w": "узнаете"}]) == 1.0,
           "ударения и ё не мешают сравнению")

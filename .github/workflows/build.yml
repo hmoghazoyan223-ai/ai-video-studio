@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       comfyui_ref:
-        description: "ComfyUI: коммит или тег (по умолчанию master)"
-        default: "master"
+        description: "ComfyUI: коммит или тег"
+        default: "9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac"
 
 permissions:
   contents: read
@@ -56,7 +56,7 @@ jobs:
           context: .
           push: true
           build-args: |
-            COMFYUI_REF=${{ inputs.comfyui_ref || 'master' }}
+            COMFYUI_REF=${{ inputs.comfyui_ref || '9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac' }}
           tags: |
             ${{ steps.img.outputs.name }}:latest
             ${{ steps.img.outputs.name }}:${{ github.sha }}

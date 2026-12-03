@@ -52,8 +52,14 @@ def detect(wf: dict) -> dict:
     for nid, node in wf.items():
         cls = node.get("class_type", "")
         inputs = node.get("inputs", {})
+        title = str(node.get("_meta", {}).get("title", "")).lower()
         if cls == "LoadImage" and "image" in inputs:
             found.setdefault("image", [nid, "image"])
+        # шаблон FastH3: длительность в отдельном узле «Float (duration)» → Math Expression → length
+        if cls in ("PrimitiveFloat", "PrimitiveInt") and "duration" in title and isinstance(inputs.get("value"), (int, float)):
+            found.setdefault("duration", [nid, "value"])
+        if cls == "ImageScaleToTotalPixels" and isinstance(inputs.get("megapixels"), (int, float)):
+            found.setdefault("megapixels", [nid, "megapixels"])
         for k, v in inputs.items():
             if k in PROMPT_KEYS and isinstance(v, str):
                 prompts.append((("TextEncode" in cls or "Prompt" in cls), len(v), nid, k))
@@ -111,6 +117,7 @@ def fill(wf: dict, mapping: dict, *, prompt: str, image: str, frames: int, secon
     put("seed", seed)
     put("width", config.GEN_W)
     put("height", config.GEN_H)
+    put("megapixels", round(config.GEN_W * config.GEN_H / 1e6, 2))  # 768×1376 → 1.06
     return out
 
 

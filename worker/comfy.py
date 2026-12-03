@@ -101,7 +101,7 @@ class ComfyClient:
             if item:
                 status = item.get("status", {})
                 if status.get("status_str") == "error":
-                    raise ComfyError(f"ошибка генерации: {json.dumps(status.get('messages', status), ensure_ascii=False)[:1500]}")
+                    raise ComfyError(f"ошибка генерации: {self._error_text(status)}")
                 if status.get("completed"):
                     break
             if time.time() - t0 > timeout_s:
@@ -126,6 +126,15 @@ class ComfyClient:
             requests.post(f"{self.url}/interrupt", timeout=10)
         except requests.RequestException:
             pass
+
+    @staticmethod
+    def _error_text(status: dict) -> str:
+        """Из сообщений ComfyUI — только суть: какой узел и какое исключение."""
+        for msg in status.get("messages", []):
+            if isinstance(msg, list) and len(msg) == 2 and msg[0] == "execution_error":
+                d = msg[1]
+                return f"узел {d.get('node_type')} ({d.get('node_id')}): {d.get('exception_type')}: {str(d.get('exception_message', '')).strip()[:800]}"
+        return json.dumps(status.get("messages", status), ensure_ascii=False)[:1500]
 
     @staticmethod
     def _find_video(outputs: dict):
