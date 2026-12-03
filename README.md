@@ -44,9 +44,9 @@ tests/                     проверка воркера без видеока
 1. Cloudflare → **R2 object storage** → Overview → API Tokens → **Manage** → Create Account API token.
 2. Permissions: **Object Read & Write**, ограничьте бакетом `content-engine-media` → Create.
 3. Сохраните **Access Key ID** и **Secret Access Key**: секрет показывается только один раз. В чат его не присылайте.
-4. Публичный адрес бакета: Settings → **Custom Domains**. Для работы нужен свой домен. Адрес r2.dev
-   (Public Development URL) подходит только для тестов, он ограничен по скорости.
-   Этот адрес пойдёт в `R2_PUBLIC_BASE_URL`, например `https://media.example.com`.
+4. Публичный домен бакету не нужен. Воркер возвращает подписанную ссылку на 7 дней (`video_url`), по ней ролик
+   открывается в браузере и в плеере дашборда. Если позже подключите свой домен, задайте `R2_PUBLIC_BASE_URL`,
+   и ссылки станут постоянными.
 5. В RunPod → **Secrets** создайте секреты `r2_access_key_id`, `r2_secret_access_key`, `studio_token`.
    Значение `studio_token` — любая длинная случайная строка.
 
@@ -70,7 +70,6 @@ R2_ACCOUNT_ID=0a94affb3128a6f2fec161ecdcbdcbb4
 R2_ACCESS_KEY_ID={{ RUNPOD_SECRET_r2_access_key_id }}
 R2_SECRET_ACCESS_KEY={{ RUNPOD_SECRET_r2_secret_access_key }}
 R2_BUCKET=content-engine-media
-R2_PUBLIC_BASE_URL=https://<публичный адрес бакета>
 COMFY_PUBLIC=1
 SELF_DELETE=0
 ```
@@ -141,7 +140,8 @@ python tools/studio.py health
 | `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | — | обязательны |
 | `R2_BUCKET` | `content-engine-media` | |
 | `R2_PREFIX` | `studio/raw` | папка в бакете |
-| `R2_PUBLIC_BASE_URL` | — | без него `video_url` = null (останется `key`) |
+| `R2_PUBLIC_BASE_URL` | — | свой домен бакета; без него `video_url` — подписанная ссылка |
+| `R2_URL_TTL` | 604800 | срок подписанной ссылки, сек (максимум R2 — 7 дней) |
 | `MAX_ATTEMPTS` | 3 | попыток на часть |
 | `SPEECH_MATCH_MIN` | 0.85 | порог совпадения речи |
 | `PART_TIMEOUT_MIN` | 20 | лимит на генерацию одной части |

@@ -45,7 +45,8 @@ R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "")
 R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "")
 R2_BUCKET = os.environ.get("R2_BUCKET", "content-engine-media")
 R2_PREFIX = os.environ.get("R2_PREFIX", "studio/raw").strip("/")
-R2_PUBLIC_BASE_URL = os.environ.get("R2_PUBLIC_BASE_URL", "").rstrip("/")
+R2_PUBLIC_BASE_URL = os.environ.get("R2_PUBLIC_BASE_URL", "").rstrip("/")  # пусто — подписанные ссылки
+R2_URL_TTL = _int("R2_URL_TTL", 604800)  # срок подписанной ссылки, сек (максимум R2 — 7 дней)
 LOCAL_STORAGE_DIR = Path(os.environ.get("LOCAL_STORAGE_DIR", "/workspace/studio/out"))
 
 SELF_DELETE = os.environ.get("SELF_DELETE", "0") == "1"  # движок ставит 1; в ручных сессиях 0

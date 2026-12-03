@@ -42,13 +42,17 @@ def _upload_r2(path: Path, key: str) -> dict:
         config=Config(retries={"max_attempts": 5, "mode": "standard"}),
     )
     s3.upload_file(str(path), config.R2_BUCKET, key, ExtraArgs={"ContentType": "video/mp4"})
-    url = f"{config.R2_PUBLIC_BASE_URL}/{key}" if config.R2_PUBLIC_BASE_URL else None
     log.info("загружено в R2: %s/%s", config.R2_BUCKET, key)
-    return {"key": key, "bucket": config.R2_BUCKET, "url": url}
+    if config.R2_PUBLIC_BASE_URL:
+        return {"key": key, "bucket": config.R2_BUCKET, "url": f"{config.R2_PUBLIC_BASE_URL}/{key}", "url_expires": None}
+    # без публичного домена — подписанная ссылка (R2 допускает до 7 дней)
+    ttl = min(config.R2_URL_TTL, 604800)
+    url = s3.generate_presigned_url("get_object", Params={"Bucket": config.R2_BUCKET, "Key": key}, ExpiresIn=ttl)
+    return {"key": key, "bucket": config.R2_BUCKET, "url": url, "url_expires": int(time.time()) + ttl}
 
 
 def _upload_local(path: Path, key: str) -> dict:
     dst = config.LOCAL_STORAGE_DIR / key
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(path, dst)
-    return {"key": key, "bucket": "local", "url": dst.as_uri()}
+    return {"key": key, "bucket": "local", "url": dst.as_uri(), "url_expires": None}

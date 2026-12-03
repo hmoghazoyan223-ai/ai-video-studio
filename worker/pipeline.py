@@ -83,7 +83,7 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
         up = storage.upload(final, key)
         info = media.probe(final)
         return {
-            "video_url": up["url"], "key": up["key"], "bucket": up["bucket"],
+            "video_url": up["url"], "url_expires": up["url_expires"], "key": up["key"], "bucket": up["bucket"],
             "duration": round(info["duration"], 3), "width": info["width"], "height": info["height"],
             "part1": meta1, "part2": meta2,
             "speech_match": checks.speech_match(all_text, words) if config.CHECK_SPEECH else None,
