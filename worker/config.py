@@ -38,6 +38,7 @@ MAX_ATTEMPTS = _int("MAX_ATTEMPTS", 3)
 PART_TIMEOUT_MIN = _int("PART_TIMEOUT_MIN", 20)
 SPEECH_MATCH_MIN = _float("SPEECH_MATCH_MIN", 0.85)
 CHECK_SPEECH = os.environ.get("CHECK_SPEECH", "1") == "1"
+WHISPER_DEVICE = os.environ.get("WHISPER_DEVICE", "auto")  # auto | cuda | cpu
 WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "/workspace/models/whisper/large-v3")
 
 STORAGE = os.environ.get("STORAGE", "r2")  # r2 | local

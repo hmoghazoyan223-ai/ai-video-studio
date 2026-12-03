@@ -10,6 +10,8 @@ from . import config, media
 
 log = logging.getLogger("checks")
 _whisper = None
+_whisper_device = None
+_gpu_failed = False
 _whisper_lock = threading.Lock()
 
 
@@ -48,17 +50,31 @@ def black_or_frozen(path: Path) -> list:
     return issues
 
 
-def _model():
-    global _whisper
+def _load(device: str):
+    from faster_whisper import WhisperModel
+    compute = "float16" if device == "cuda" else "int8"
+    log.info("Whisper: загрузка на %s", device)
+    return WhisperModel(config.WHISPER_MODEL, device=device, compute_type=compute)
+
+
+def _model(force_cpu=False):
+    """WHISPER_DEVICE: auto (GPU, при любой ошибке — CPU), cuda или cpu."""
+    global _whisper, _whisper_device
     with _whisper_lock:
-        if _whisper is None:
-            from faster_whisper import WhisperModel
+        global _gpu_failed
+        if force_cpu:
+            _gpu_failed = True  # дальше GPU не пробуем: не перезагружать модель на каждом клипе
+        want = "cpu" if _gpu_failed or config.WHISPER_DEVICE == "cpu" else "cuda"
+        if _whisper is None or _whisper_device != want:
             try:
-                _whisper = WhisperModel(config.WHISPER_MODEL, device="cuda", compute_type="float16")
-                log.info("Whisper на GPU")
-            except Exception as e:  # нет библиотек CUDA 12 для ctranslate2 — считаем на CPU
-                log.info("Whisper на CPU (%s)", str(e)[:120])
-                _whisper = WhisperModel(config.WHISPER_MODEL, device="cpu", compute_type="int8")
+                _whisper = _load(want)
+            except Exception as e:
+                if want == "cpu":
+                    raise
+                log.warning("Whisper на GPU не загрузился (%s) — считаю на CPU", str(e)[:200])
+                want, _gpu_failed = "cpu", True
+                _whisper = _load("cpu")
+            _whisper_device = want
         return _whisper
 
 
@@ -77,7 +93,20 @@ def _audio_16k(path: Path):
 def transcribe(path: Path, language: str) -> list:
     """Слова со временем: [{"w": "Вы", "start": 0.42, "end": 0.58}, ...]"""
     lang = config.LANG_CODES.get(language.strip().lower(), language.strip().lower()[:2])
-    segments, _ = _model().transcribe(_audio_16k(path), language=lang, word_timestamps=True, vad_filter=False, beam_size=5)
+    audio = _audio_16k(path)
+    try:
+        return _run(_model(), audio, lang)
+    except Exception as e:
+        # GPU-библиотеки Whisper (CUDA 12) могут отсутствовать в образе с CUDA 13: ошибка
+        # появляется только во время распознавания, поэтому повторяем на CPU.
+        if _whisper_device == "cpu" or config.WHISPER_DEVICE == "cuda":
+            raise
+        log.warning("Whisper на GPU не сработал (%s) — повтор на CPU", str(e)[:200])
+        return _run(_model(force_cpu=True), audio, lang)
+
+
+def _run(model, audio, lang) -> list:
+    segments, _ = model.transcribe(audio, language=lang, word_timestamps=True, vad_filter=False, beam_size=5)
     words = []
     for seg in segments:
         for w in seg.words or []:
