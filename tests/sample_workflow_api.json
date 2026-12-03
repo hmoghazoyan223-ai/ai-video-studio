@@ -1,0 +1,7 @@
+{
+  "7": {"class_type": "LoadImage", "inputs": {"image": "example.png"}},
+  "12": {"class_type": "TextEncodeMiniMaxH3", "inputs": {"text": "placeholder prompt", "clip": ["3", 0]}},
+  "13": {"class_type": "Note", "inputs": {"text": "x"}},
+  "15": {"class_type": "FastH3ImageToVideo", "inputs": {"positive": ["12", 0], "start_image": ["7", 0], "duration": 5, "noise_seed": 0, "width": 1344, "height": 768}},
+  "20": {"class_type": "SaveVideo", "inputs": {"video": ["15", 0], "filename_prefix": "video/MiniMax_H3"}}
+}

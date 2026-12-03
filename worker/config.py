@@ -1,0 +1,59 @@
+"""Все настройки воркера — из переменных окружения пода."""
+import os
+from pathlib import Path
+
+
+def _int(name, default):
+    return int(os.environ.get(name, default))
+
+
+def _float(name, default):
+    return float(os.environ.get(name, default))
+
+
+PORT = _int("STUDIO_PORT", 8000)
+TOKEN = os.environ.get("STUDIO_TOKEN", "")
+
+COMFY_DIR = Path(os.environ.get("COMFY_DIR", "/opt/ComfyUI"))
+COMFY_PORT = _int("COMFY_PORT", 8188)
+COMFY_URL = os.environ.get("COMFY_URL", f"http://127.0.0.1:{COMFY_PORT}")
+COMFY_PUBLIC = os.environ.get("COMFY_PUBLIC", "0") == "1"  # открыть интерфейс ComfyUI наружу (ручные сессии)
+COMFY_MANAGED = os.environ.get("COMFY_MANAGED", "1") == "1"  # воркер сам запускает ComfyUI
+
+STUDIO_DIR = Path(os.environ.get("STUDIO_DIR", "/workspace/studio"))
+WORKFLOW_DIRS = [STUDIO_DIR / "workflows", Path(__file__).resolve().parent.parent / "workflows"]
+JOBS_DIR = STUDIO_DIR / "jobs"
+WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp/studio"))
+LOG_DIR = Path(os.environ.get("LOG_DIR", "/workspace/logs"))
+
+GEN_W = _int("GEN_W", 768)
+GEN_H = _int("GEN_H", 1376)
+OUT_W = _int("OUT_W", 720)
+OUT_H = _int("OUT_H", 1280)
+FPS = _int("FPS", 24)
+TOTAL_SECONDS = _float("TOTAL_SECONDS", 20.0)
+
+MAX_ATTEMPTS = _int("MAX_ATTEMPTS", 3)
+PART_TIMEOUT_MIN = _int("PART_TIMEOUT_MIN", 20)
+SPEECH_MATCH_MIN = _float("SPEECH_MATCH_MIN", 0.85)
+CHECK_SPEECH = os.environ.get("CHECK_SPEECH", "1") == "1"
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "/workspace/models/whisper/large-v3")
+
+STORAGE = os.environ.get("STORAGE", "r2")  # r2 | local
+R2_ACCOUNT_ID = os.environ.get("R2_ACCOUNT_ID", "")
+R2_ACCESS_KEY_ID = os.environ.get("R2_ACCESS_KEY_ID", "")
+R2_SECRET_ACCESS_KEY = os.environ.get("R2_SECRET_ACCESS_KEY", "")
+R2_BUCKET = os.environ.get("R2_BUCKET", "content-engine-media")
+R2_PREFIX = os.environ.get("R2_PREFIX", "studio/raw").strip("/")
+R2_PUBLIC_BASE_URL = os.environ.get("R2_PUBLIC_BASE_URL", "").rstrip("/")
+LOCAL_STORAGE_DIR = Path(os.environ.get("LOCAL_STORAGE_DIR", "/workspace/studio/out"))
+
+SELF_DELETE = os.environ.get("SELF_DELETE", "0") == "1"  # движок ставит 1; в ручных сессиях 0
+IDLE_MINUTES = _int("IDLE_MINUTES", 15)
+RUNPOD_POD_ID = os.environ.get("RUNPOD_POD_ID", "")
+# Ключ для самоудаления: свой урезанный ключ, иначе ключ пода, который RunPod выдаёт сам.
+SELF_DELETE_KEY = os.environ.get("STUDIO_SELF_DELETE_KEY") or os.environ.get("RUNPOD_API_KEY", "")
+RUNPOD_API = os.environ.get("RUNPOD_API", "https://api.runpod.io")
+
+LANG_CODES = {"russian": "ru", "czech": "cs", "english": "en", "ukrainian": "uk", "polish": "pl",
+              "german": "de", "slovak": "sk", "armenian": "hy"}

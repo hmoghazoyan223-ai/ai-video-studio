@@ -1,0 +1,126 @@
+"""Воркфлоу ComfyUI в формате API: загрузка, поиск нужных полей, подстановка значений.
+
+Воркфлоу:  fasth3  — основной (FastH3 I2V), h3_full — полная H3 для последней попытки (необязателен).
+Файлы ищутся сначала на томе (/workspace/studio/workflows/<name>.json), потом в образе (/app/workflows).
+Поля находятся автоматически. Если автопоиск ошибся — рядом кладётся <name>.nodes.json, например:
+  {"prompt": ["12", "text"], "image": ["7", "image"], "duration": ["15", "duration"], "seed": ["15", "noise_seed"]}
+"""
+import copy
+import json
+from pathlib import Path
+
+from . import config
+
+NAMES = ("fasth3", "h3_full")
+PROMPT_KEYS = ("text", "prompt", "positive_prompt")
+FRAME_KEYS = ("length", "num_frames", "frames", "video_length")
+SECOND_KEYS = ("duration", "seconds", "duration_seconds")
+SEED_KEYS = ("noise_seed", "seed")
+
+
+class WorkflowError(RuntimeError):
+    pass
+
+
+def path_for(name: str):
+    for d in config.WORKFLOW_DIRS:
+        p = d / f"{name}.json"
+        if p.exists():
+            return p
+    return None
+
+
+def available():
+    return [n for n in NAMES if path_for(n)]
+
+
+def unwrap(data: dict) -> dict:
+    """Принимает экспорт API-формата; отличает его от обычного (UI) формата."""
+    if "prompt" in data and isinstance(data["prompt"], dict) and "nodes" not in data:
+        data = data["prompt"]
+    if "nodes" in data and "links" in data:
+        raise WorkflowError("это обычный формат воркфлоу; нужен экспорт в формате API (Workflow → Export (API))")
+    if not data or not all(isinstance(v, dict) and "class_type" in v for v in data.values()):
+        raise WorkflowError("файл не похож на воркфлоу ComfyUI в формате API")
+    return data
+
+
+def detect(wf: dict) -> dict:
+    """Ищет узлы для промпта, картинки, длительности, seed и размера кадра."""
+    found = {}
+    prompts = []
+    for nid, node in wf.items():
+        cls = node.get("class_type", "")
+        inputs = node.get("inputs", {})
+        if cls == "LoadImage" and "image" in inputs:
+            found.setdefault("image", [nid, "image"])
+        for k, v in inputs.items():
+            if k in PROMPT_KEYS and isinstance(v, str):
+                prompts.append((("TextEncode" in cls or "Prompt" in cls), len(v), nid, k))
+            elif k in FRAME_KEYS and isinstance(v, int):
+                found.setdefault("frames", [nid, k])
+            elif k in SECOND_KEYS and isinstance(v, (int, float)):
+                found.setdefault("duration", [nid, k])
+            elif k in SEED_KEYS and isinstance(v, int):
+                found.setdefault("seed", [nid, k])
+            elif k == "width" and isinstance(v, int):
+                found.setdefault("width", [nid, k])
+            elif k == "height" and isinstance(v, int):
+                found.setdefault("height", [nid, k])
+    if prompts:
+        prompts.sort(reverse=True)  # сначала узлы TextEncode/Prompt, потом самый длинный текст
+        found["prompt"] = [prompts[0][2], prompts[0][3]]
+    return found
+
+
+def mapping_for(name: str, wf: dict) -> dict:
+    found = detect(wf)
+    override = path_for(f"{name}.nodes")
+    if override:
+        found.update(json.loads(override.read_text()))
+    missing = [k for k in ("prompt", "image") if k not in found]
+    if "frames" not in found and "duration" not in found:
+        missing.append("frames/duration")
+    if missing:
+        raise WorkflowError(f"в воркфлоу {name} не найдены поля: {', '.join(missing)}; добавьте {name}.nodes.json")
+    return found
+
+
+def load(name: str):
+    p = path_for(name)
+    if not p:
+        raise WorkflowError(f"нет воркфлоу {name}.json")
+    wf = unwrap(json.loads(p.read_text()))
+    return wf, mapping_for(name, wf)
+
+
+def fill(wf: dict, mapping: dict, *, prompt: str, image: str, frames: int, seconds: float, seed: int) -> dict:
+    out = copy.deepcopy(wf)
+
+    def put(key, value):
+        if key in mapping:
+            nid, field = mapping[key]
+            if str(nid) not in out:
+                raise WorkflowError(f"узел {nid} ({key}) не найден в воркфлоу")
+            out[str(nid)]["inputs"][field] = value
+
+    put("prompt", prompt)
+    put("image", image)
+    put("frames", frames)
+    put("duration", seconds)
+    put("seed", seed)
+    put("width", config.GEN_W)
+    put("height", config.GEN_H)
+    return out
+
+
+def save(name: str, data: dict) -> dict:
+    """Сохраняет воркфлоу на том (PUT /workflows/<name>) и возвращает найденные поля."""
+    if name not in NAMES:
+        raise WorkflowError(f"имя воркфлоу: одно из {NAMES}")
+    wf = unwrap(data)
+    mapping = mapping_for(name, wf)
+    d = config.WORKFLOW_DIRS[0]
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{name}.json").write_text(json.dumps(wf, ensure_ascii=False, indent=1))
+    return mapping

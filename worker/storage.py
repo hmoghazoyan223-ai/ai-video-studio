@@ -1,0 +1,54 @@
+"""Загрузка готового ролика: Cloudflare R2 (S3 API) или локальная папка для тестов."""
+import logging
+import shutil
+import time
+from pathlib import Path
+
+from . import config
+
+log = logging.getLogger("storage")
+
+
+class StorageError(RuntimeError):
+    pass
+
+
+def upload(path: Path, key: str) -> dict:
+    """Возвращает {"key": ..., "url": ...}; url — публичная ссылка (если задан R2_PUBLIC_BASE_URL)."""
+    last = None
+    for attempt in range(1, 4):
+        try:
+            return _upload_r2(path, key) if config.STORAGE == "r2" else _upload_local(path, key)
+        except Exception as e:  # сеть, временная ошибка R2
+            last = e
+            log.warning("загрузка не удалась (попытка %d): %s", attempt, e)
+            time.sleep(5 * attempt)
+    raise StorageError(f"не удалось загрузить {key}: {last}")
+
+
+def _upload_r2(path: Path, key: str) -> dict:
+    import boto3
+    from botocore.config import Config
+
+    for name in ("R2_ACCOUNT_ID", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+        if not getattr(config, name):
+            raise StorageError(f"не задан {name}")
+    s3 = boto3.client(
+        "s3",
+        endpoint_url=f"https://{config.R2_ACCOUNT_ID}.r2.cloudflarestorage.com",
+        aws_access_key_id=config.R2_ACCESS_KEY_ID,
+        aws_secret_access_key=config.R2_SECRET_ACCESS_KEY,
+        region_name="auto",
+        config=Config(retries={"max_attempts": 5, "mode": "standard"}),
+    )
+    s3.upload_file(str(path), config.R2_BUCKET, key, ExtraArgs={"ContentType": "video/mp4"})
+    url = f"{config.R2_PUBLIC_BASE_URL}/{key}" if config.R2_PUBLIC_BASE_URL else None
+    log.info("загружено в R2: %s/%s", config.R2_BUCKET, key)
+    return {"key": key, "bucket": config.R2_BUCKET, "url": url}
+
+
+def _upload_local(path: Path, key: str) -> dict:
+    dst = config.LOCAL_STORAGE_DIR / key
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(path, dst)
+    return {"key": key, "bucket": "local", "url": dst.as_uri()}

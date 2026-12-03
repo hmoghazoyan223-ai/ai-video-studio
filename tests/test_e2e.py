@@ -1,0 +1,198 @@
+"""Сквозная проверка воркера без видеокарты: поддельный ComfyUI, локальное хранилище, имитация Whisper.
+Запуск из корня репозитория:  python tests/test_e2e.py"""
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import requests
+
+ROOT = Path(__file__).resolve().parent.parent
+TMP = Path(tempfile.mkdtemp(prefix="studio_test_"))
+(TMP / "whisper").mkdir()
+os.environ.update({
+    "STUDIO_DIR": str(TMP / "studio"), "WORK_DIR": str(TMP / "work"), "LOG_DIR": str(TMP / "logs"),
+    "COMFY_MANAGED": "0", "COMFY_URL": "http://127.0.0.1:18188", "STORAGE": "local",
+    "LOCAL_STORAGE_DIR": str(TMP / "out"), "STUDIO_TOKEN": "test-token", "WHISPER_MODEL": str(TMP / "whisper"),
+    "STUDIO_PORT": "18000", "FAIL_FIRST": "1", "SELF_DELETE": "0",
+})
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import fake_comfy  # noqa: E402
+from worker import app, checks, config, media  # noqa: E402
+
+API = "http://127.0.0.1:18000"
+AUTH = {"Authorization": "Bearer test-token"}
+SPEECH = {"bad_next": 0}
+
+
+def fake_transcribe(path, language):
+    """Слова из реплик последнего промпта, равномерно по длине клипа (вместо настоящего Whisper)."""
+    prompt = fake_comfy.STATE["runs"][-1]["prompt"]
+    text = " ".join(re.findall(r"<d>\[[^\]]+\]\s*(.*?)</d>", prompt))
+    words = text.split()
+    if SPEECH["bad_next"] > 0:
+        SPEECH["bad_next"] -= 1
+        words = ["бла"] * len(words)
+    dur = media.probe(Path(path))["video_duration"]
+    tail = 0.1 if SPEECH.get("long_next") else 0.9  # long_next — речь до самого конца клипа
+    SPEECH["long_next"] = 0
+    step = (dur - 0.3 - tail) / max(len(words), 1)
+    return [{"w": w, "start": round(0.3 + i * step, 3), "end": round(0.3 + (i + 1) * step - 0.05, 3)} for i, w in enumerate(words)]
+
+
+checks.transcribe = fake_transcribe
+
+
+def png_b64(w=1024, h=1536):
+    p = TMP / f"img_{w}x{h}.png"
+    subprocess.run(["ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i", f"testsrc=size={w}x{h}", "-frames:v", "1", str(p)],
+                   check=True, capture_output=True)
+    return base64.b64encode(p.read_bytes()).decode()
+
+
+def prompt(lines):
+    body = " ".join(f"(S1) says: <d>[Russian] {t}</d>" for t in lines)
+    return ("For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
+            f"integrated_multimodal_description: [Shot 1] Live-action. {body}\n\noverall_soundscape: Room tone.\n\nnon_diegetic_music: N/A")
+
+
+P1 = ["Вы что, не видите? Я тут сорок минут стою!", "Мне только спросить. Мне плохо.",
+      "Всем плохо! Встаньте в очередь, как все нормальные люди!", "Вы правда меня не узнаёте?"]
+P2 = ["Через месяц он сам пришёл ко мне. Продолжение в комментариях."]
+
+
+def job(story_id, with_part2_image=True):
+    return {
+        "story_id": story_id, "language": "Russian",
+        "part1": {"prompt": prompt(P1), "image_b64": png_b64(), "frames": 362, "seconds": 15},
+        "part2": {"prompt": prompt(P2), "frames": 124, "seconds": 5, **({"image_b64": png_b64()} if with_part2_image else {})},
+        "lines": [{"part": 1, "speaker": "A" if i % 2 == 0 else "V", "text": t} for i, t in enumerate(P1)]
+                 + [{"part": 2, "speaker": "V", "text": P2[0]}],
+    }
+
+
+def wait_done(job_id, timeout=600):
+    t0 = time.time()
+    stages = []
+    while time.time() - t0 < timeout:
+        st = requests.get(f"{API}/jobs/{job_id}", headers=AUTH).json()
+        if not stages or stages[-1] != st["stage"]:
+            stages.append(st["stage"])
+        if st["status"] in ("done", "failed"):
+            return st, stages
+        time.sleep(0.5)
+    raise AssertionError("задание не завершилось")
+
+
+def check(cond, msg):
+    print(("  OK   " if cond else "  FAIL ") + msg)
+    if not cond:
+        raise SystemExit(1)
+
+
+def main():
+    fake_comfy.start(18188)
+    threading.Thread(target=app.main, daemon=True).start()
+    for _ in range(50):
+        try:
+            requests.get(f"{API}/health", timeout=1)
+            break
+        except requests.RequestException:
+            time.sleep(0.1)
+
+    print("1. health и загрузка воркфлоу")
+    h = requests.get(f"{API}/health").json()
+    check(h["comfy"] and not h["ready"] and h["workflows"] == [], f"без воркфлоу не готов: {h}")
+    r = requests.put(f"{API}/workflows/fasth3", headers=AUTH, json={"nodes": [], "links": []})
+    check(r.status_code == 400 and "API" in r.json()["error"], f"UI-формат отклонён: {r.json()}")
+    r = requests.put(f"{API}/workflows/fasth3", json=json.loads((ROOT / "tests/sample_workflow_api.json").read_text()))
+    check(r.status_code == 401, "без токена — 401")
+    r = requests.put(f"{API}/workflows/fasth3", headers=AUTH, json=json.loads((ROOT / "tests/sample_workflow_api.json").read_text()))
+    f = r.json().get("fields", {})
+    check(r.status_code == 200 and f["prompt"] == ["12", "text"] and f["image"] == ["7", "image"]
+          and f["duration"] == ["15", "duration"] and f["seed"] == ["15", "noise_seed"], f"поля найдены: {f}")
+    check(requests.get(f"{API}/health").json()["ready"], "после загрузки воркфлоу — готов")
+
+    print("2. проверка задания")
+    bad = job("bad"); bad["part1"]["prompt"] = "просто текст"
+    r = requests.post(f"{API}/jobs", headers=AUTH, json=bad)
+    check(r.status_code == 400, f"промпт не в формате H3 — 400: {r.json()}")
+
+    print("3. ролик с отдельной картинкой части 2 (брак части 1 по длине, брак речи части 2)")
+    SPEECH["bad_next"] = 0
+    j = job("st_test_A")
+    r = requests.post(f"{API}/jobs", headers=AUTH, json=j)
+    check(r.status_code == 202, "задание принято — 202")
+    job_id = r.json()["job_id"]
+    r2 = requests.post(f"{API}/jobs", headers=AUTH, json=j)
+    check(r2.status_code == 200 and r2.json()["job_id"] == job_id, "повтор того же story_id — то же задание")
+    SPEECH["bad_next"] = 0
+    # брак речи — на первой проверке части 2: часть 1 проверяется дважды (брак длины + хорошая), потом часть 2
+    orig = checks.transcribe
+    calls = {"n": 0}
+
+    def tr(path, lang):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            SPEECH["bad_next"] = 1
+        return orig(path, lang)
+    checks.transcribe = tr
+    st, stages = wait_done(job_id)
+    checks.transcribe = orig
+    check(st["status"] == "done", f"готово: {st.get('error')}")
+    res = st["result"]
+    print("     этапы:", " → ".join(stages))
+    check(res["part1"]["attempt"] == 2, f"часть 1 переделана после брака длины (попытка {res['part1']['attempt']})")
+    check(res["part2"]["attempt"] == 2, f"часть 2 переделана после брака речи (попытка {res['part2']['attempt']})")
+    check(abs(res["duration"] - 20.0) <= 0.05 and (res["width"], res["height"]) == (720, 1280),
+          f"итог {res['duration']} с, {res['width']}x{res['height']}")
+    out = Path(res["video_url"].removeprefix("file://"))
+    info = media.probe(out)
+    check(out.exists() and info["has_audio"] and abs(info["video_duration"] - 20.0) <= 0.05, f"файл в хранилище: {out.name}, {info}")
+    w = res["words"]
+    check(all(a["start"] <= b["start"] for a, b in zip(w, w[1:])) and w[-1]["start"] < 20, "слова по порядку и внутри 20 с")
+    p2_first = next(x for x in w if x["w"] == "Через")
+    check(15.0 < p2_first["start"] < 16.0, f"слова части 2 сдвинуты на длину части 1 ({p2_first['start']} с)")
+    check(res["speech_match"] == 1.0, f"речь совпала полностью: {res['speech_match']}")
+    runs = fake_comfy.STATE["runs"]
+    check(len({r_["seed"] for r_ in runs}) == len(runs), "у каждой попытки свой seed")
+
+    print("4. ролик без картинки части 2 (продолжение с последнего кадра)")
+    j = job("st_test_B", with_part2_image=False)
+    st, _ = wait_done(requests.post(f"{API}/jobs", headers=AUTH, json=j).json()["job_id"])
+    check(st["status"] == "done" and abs(st["result"]["duration"] - 20.0) <= 0.05, f"готово: {st.get('error')}")
+
+    print("4б. речь части 2 до самого конца — попала бы под обрезку на 20 с")
+    calls["n"] = 0
+
+    def tr_long(path, lang):
+        calls["n"] += 1
+        if calls["n"] == 2:  # первая проверка части 2
+            SPEECH["long_next"] = 1
+        return orig(path, lang)
+    checks.transcribe = tr_long
+    st, _ = wait_done(requests.post(f"{API}/jobs", headers=AUTH, json=job("st_test_C")).json()["job_id"])
+    checks.transcribe = orig
+    check(st["status"] == "done" and st["result"]["part2"]["attempt"] == 2, "часть 2 переделана, итог без обрезанной реплики")
+    check(st["result"]["words"][-1]["end"] <= 20.0, f"последнее слово кончается до 20 с ({st['result']['words'][-1]['end']} с)")
+
+    print("5. задания на томе переживают перезапуск воркера")
+    mgr2 = app.JobManager(None, None)
+    check(job_id in mgr2.jobs and mgr2.jobs[job_id]["status"] == "done", "задание восстановлено из файла")
+
+    print("6. нормализация речи: ударения, ё, регистр, пунктуация")
+    check(checks.speech_match("Вы правда меня не узнаёте?", [{"w": "вы"}, {"w": "пра́вда"}, {"w": "меня"}, {"w": "не"}, {"w": "узнаете"}]) == 1.0,
+          "ударения и ё не мешают сравнению")
+    print("\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,149 @@
+"""Один ролик: картинки → часть 1 → часть 2 → склейка → проверки → слова → загрузка.
+Брак переделывается сразу: новый seed, на последней попытке — полная H3 (если её воркфлоу есть)."""
+import base64
+import logging
+import random
+import shutil
+import time
+from pathlib import Path
+
+import requests
+
+from . import checks, config, media, storage, workflows
+from .comfy import ComfyError
+
+log = logging.getLogger("pipeline")
+DEFAULTS = {1: (362, 15.0), 2: (124, 5.0)}
+
+
+class JobError(RuntimeError):
+    pass
+
+
+def validate(job: dict) -> dict:
+    """Проверяет и дополняет задание. Ошибка — сразу 400, GPU не тратится."""
+    if not isinstance(job, dict):
+        raise JobError("задание должно быть JSON-объектом")
+    if not str(job.get("story_id", "")).strip():
+        raise JobError("нет story_id")
+    job.setdefault("language", "Russian")
+    job.setdefault("lines", [])
+    for n in (1, 2):
+        part = job.get(f"part{n}")
+        if not isinstance(part, dict):
+            raise JobError(f"нет part{n}")
+        prompt = part.get("prompt", "")
+        if "integrated_multimodal_description:" not in prompt:
+            raise JobError(f"part{n}.prompt не в формате H3 (нет integrated_multimodal_description:)")
+        if n == 1 and not (part.get("image_url") or part.get("image_b64")):
+            raise JobError("нет part1.image_url")
+        part.setdefault("frames", DEFAULTS[n][0])
+        part.setdefault("seconds", DEFAULTS[n][1])
+    for ln in job["lines"]:
+        if not isinstance(ln, dict) or ln.get("part") not in (1, 2) or not ln.get("text"):
+            raise JobError("lines: каждый элемент {part: 1|2, speaker, text}")
+    return job
+
+
+def process(job: dict, report, comfy, comfy_proc) -> dict:
+    t0 = time.time()
+    work = config.WORK_DIR / job["job_id"]
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    try:
+        img1 = media.prepare_image(_fetch_image(job["part1"], work / "src1"), work / "start1.png")
+        clip1, meta1 = _make_part(1, job, img1, work, report, comfy, comfy_proc)
+
+        continues = not (job["part2"].get("image_url") or job["part2"].get("image_b64"))
+        if continues:
+            img2 = media.last_frame(clip1, work / "start2.png")
+        else:
+            img2 = media.prepare_image(_fetch_image(job["part2"], work / "src2"), work / "start2.png")
+        # часть 2 в итоговом ролике обрезается на 20,00 с — речь должна закончиться раньше
+        offset = media.probe(clip1)["video_duration"] - (1 / config.FPS if continues else 0)
+        speech_until = config.TOTAL_SECONDS - offset + (1 / config.FPS if continues else 0) - 0.05
+        clip2, meta2 = _make_part(2, job, img2, work, report, comfy, comfy_proc, speech_until=speech_until)
+
+        report(stage="checking")
+        final = media.concat(clip1, clip2, work / "final.mp4", part2_continues=continues)
+        issues = checks.technical(final, expect_seconds=config.TOTAL_SECONDS, tolerance=0.05,
+                                  size=(config.OUT_W, config.OUT_H))
+        if issues:
+            raise JobError("итоговый ролик: " + "; ".join(issues))
+
+        words = meta1.pop("words") + [
+            {"w": w["w"], "start": round(w["start"] + offset, 3), "end": round(w["end"] + offset, 3)}
+            for w in meta2.pop("words")
+        ]
+        words = [w for w in words if w["start"] < config.TOTAL_SECONDS]
+        all_text = " ".join(ln["text"] for ln in job["lines"])
+
+        report(stage="uploading")
+        key = job.get("key") or f"{config.R2_PREFIX}/{job['story_id']}.mp4"
+        up = storage.upload(final, key)
+        info = media.probe(final)
+        return {
+            "video_url": up["url"], "key": up["key"], "bucket": up["bucket"],
+            "duration": round(info["duration"], 3), "width": info["width"], "height": info["height"],
+            "part1": meta1, "part2": meta2,
+            "speech_match": checks.speech_match(all_text, words) if config.CHECK_SPEECH else None,
+            "words": words,
+            "seconds_total": round(time.time() - t0),
+        }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _fetch_image(part: dict, dst: Path) -> Path:
+    if part.get("image_b64"):
+        dst.write_bytes(base64.b64decode(part["image_b64"]))
+        return dst
+    r = requests.get(part["image_url"], timeout=60)
+    if not r.ok:
+        raise JobError(f"картинка не скачалась ({r.status_code}): {part['image_url']}")
+    dst.write_bytes(r.content)
+    return dst
+
+
+def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speech_until=None):
+    part = job[f"part{n}"]
+    expected = " ".join(ln["text"] for ln in job["lines"] if ln["part"] == n)
+    have = workflows.available()
+    image_name = None
+    issues = []
+    for attempt in range(1, config.MAX_ATTEMPTS + 1):
+        name = "h3_full" if attempt == config.MAX_ATTEMPTS > 1 and "h3_full" in have else "fasth3"
+        report(stage=f"part{n}" if attempt == 1 else "retry", part=n, attempt=attempt)
+        seed = random.randint(1, 2**31 - 1)
+        t_part = time.time()
+        try:
+            if image_name is None:
+                image_name = comfy.upload_image(image)
+            wf, mapping = workflows.load(name)
+            filled = workflows.fill(wf, mapping, prompt=part["prompt"], image=image_name,
+                                    frames=part["frames"], seconds=part["seconds"], seed=seed)
+            clip = comfy.run(filled, work / f"part{n}_a{attempt}.mp4", config.PART_TIMEOUT_MIN * 60)
+        except ComfyError as e:
+            issues = [str(e)]
+            log.warning("часть %d, попытка %d: %s", n, attempt, e)
+            if not comfy_proc.alive() or "дольше" in str(e) or not comfy.ready():
+                comfy_proc.restart()
+                comfy.wait_ready()
+                image_name = None  # после перезапуска картинку загружаем заново
+            continue
+
+        issues = checks.technical(clip, expect_seconds=part["frames"] / config.FPS, tolerance=0.3)
+        words, match = [], None
+        if not issues and config.CHECK_SPEECH:
+            words = checks.transcribe(clip, job["language"])
+            if expected:
+                match = checks.speech_match(expected, words)
+                if match < config.SPEECH_MATCH_MIN:
+                    issues.append(f"речь совпала на {match:.0%} (нужно {config.SPEECH_MATCH_MIN:.0%})")
+            if speech_until and words and words[-1]["end"] > speech_until:
+                issues.append(f"речь заканчивается на {words[-1]['end']:.2f} с — попадёт под обрезку ({speech_until:.2f} с)")
+        if not issues:
+            return clip, {"model": name, "seed": seed, "attempt": attempt, "speech_match": match,
+                          "seconds": round(time.time() - t_part), "words": words}
+        log.warning("часть %d, попытка %d — брак: %s", n, attempt, "; ".join(issues))
+    raise JobError(f"часть {n} не прошла проверку за {config.MAX_ATTEMPTS} попытки: {'; '.join(issues)}")

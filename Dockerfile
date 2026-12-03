@@ -1,0 +1,41 @@
+# AI Video Studio — образ для RunPod.
+# Внутри: ComfyUI + PyTorch cu130 + KJNodes + воркер (API на порту 8000).
+# Модели НЕ в образе: они лежат на сетевом томе и подключаются при старте (/workspace/ComfyUI/models).
+FROM python:3.12-slim-bookworm
+
+ENV PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ffmpeg curl ca-certificates libgl1 libglib2.0-0 \
+ && rm -rf /var/lib/apt/lists/*
+
+# PyTorch под CUDA 13.0 (ComfyUI с H3 без него работает очень медленно).
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
+RUN pip install torch torchvision torchaudio --index-url ${TORCH_INDEX} \
+ && pip freeze | grep -E '^(torch|torchvision|torchaudio)==' > /constraints.txt \
+ && cat /constraints.txt
+
+# ComfyUI. COMFYUI_REF можно закрепить на конкретном коммите или теге.
+ARG COMFYUI_REF=master
+RUN git clone --filter=blob:none https://github.com/comfyanonymous/ComfyUI /opt/ComfyUI \
+ && cd /opt/ComfyUI && git checkout ${COMFYUI_REF} && git rev-parse HEAD > /opt/COMFYUI_COMMIT \
+ && pip install -c /constraints.txt -r requirements.txt
+
+ARG KJNODES_REF=main
+RUN git clone --filter=blob:none https://github.com/kijai/ComfyUI-KJNodes /opt/ComfyUI/custom_nodes/ComfyUI-KJNodes \
+ && cd /opt/ComfyUI/custom_nodes/ComfyUI-KJNodes && git checkout ${KJNODES_REF} \
+ && pip install -c /constraints.txt -r requirements.txt
+
+COPY worker/requirements.txt /app/worker/requirements.txt
+RUN pip install -c /constraints.txt -r /app/worker/requirements.txt
+
+COPY worker /app/worker
+COPY workflows /app/workflows
+COPY docker/entrypoint.sh /app/entrypoint.sh
+
+WORKDIR /app
+EXPOSE 8000 8188
+CMD ["bash", "/app/entrypoint.sh"]
