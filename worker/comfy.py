@@ -121,6 +121,13 @@ class ComfyClient:
                     f.write(chunk)
         return out_path
 
+    def clear_history(self):
+        """Просит ComfyUI забыть историю выполненных заданий (иначе она копится в памяти)."""
+        try:
+            requests.post(f"{self.url}/history", json={"clear": True}, timeout=10)
+        except requests.RequestException:
+            pass
+
     def interrupt(self):
         try:
             requests.post(f"{self.url}/interrupt", timeout=10)

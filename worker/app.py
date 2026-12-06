@@ -125,6 +125,12 @@ class JobManager:
             job["finished"] = time.time()
             self._save(job)
             pipeline.write_result(job)
+            if config.CLEAN_AFTER_JOB:
+                try:
+                    freed = pipeline.cleanup_after_job(self.comfy)
+                    log.info("%s уборка: освобождено %.1f МБ", job_id, freed / 1e6)
+                except Exception as e:
+                    log.warning("уборка не удалась: %s", e)
             self.running = None
             self.last_activity = time.time()
 
@@ -195,6 +201,10 @@ def make_handler(mgr: JobManager):
                     "running": mgr.running, "queue": mgr.q.qsize(),
                     "comfyui_commit": Path("/opt/COMFYUI_COMMIT").read_text().strip() if Path("/opt/COMFYUI_COMMIT").exists() else None,
                 })
+            if self.path == "/disk":
+                if not self._authorized():
+                    return
+                return self._send(200, pipeline.disk_report())
             m = re.fullmatch(r"/jobs/([\w-]+)", self.path)
             if m:
                 if not self._authorized():

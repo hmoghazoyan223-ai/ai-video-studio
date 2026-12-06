@@ -86,6 +86,72 @@ def write_result(job: dict) -> None:
         log.error("result.json не записан: %s", e)
 
 
+def disk_report() -> dict:
+    """Что занимает место: свободное место на томе и на диске контейнера и размеры папок (ГБ). Только чтение."""
+    import subprocess
+
+    def usage(path: str):
+        try:
+            u = shutil.disk_usage(path)
+            return {"total_gb": round(u.total / 1e9, 1), "used_gb": round(u.used / 1e9, 1), "free_gb": round(u.free / 1e9, 1)}
+        except OSError:
+            return None
+
+    def sizes(folder: Path) -> dict:
+        if not folder.is_dir():
+            return {}
+        p = subprocess.run("du -s --block-size=1M -- * .[!.]* 2>/dev/null | sort -n", shell=True, cwd=folder,
+                           capture_output=True, text=True, timeout=600)
+        out = {}
+        for line in p.stdout.splitlines():
+            mb, _, name = line.partition("\t")
+            if mb.isdigit() and int(mb) >= 50:               # мелочь меньше 50 МБ не показываем
+                out[name] = round(int(mb) / 1024, 2)
+        return out
+
+    ws = Path("/workspace")
+    return {
+        "volume": usage("/workspace"), "container": usage("/"),
+        "workspace": sizes(ws),
+        "workspace_comfyui": sizes(ws / "ComfyUI"),
+        "models": sizes(ws / "ComfyUI" / "models"),
+        "comfy_output_temp": {n: sizes(config.COMFY_DIR / n) for n in ("output", "temp", "input")},
+    }
+
+
+def cleanup_after_job(comfy=None) -> int:
+    """Уборка после задания: ролик уже в хранилище, на поде он больше не нужен.
+    Удаляет всё из output и temp ComfyUI и логи старше LOG_KEEP_DAYS. Возвращает число освобождённых байт.
+    Модели, workflow и файлы заданий не трогает. Никогда не падает."""
+    freed = 0
+    for name in ("output", "temp"):
+        folder = config.COMFY_DIR / name
+        if not folder.is_dir():
+            continue
+        for item in folder.iterdir():
+            try:
+                if item.is_dir() and not item.is_symlink():
+                    freed += sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
+                    shutil.rmtree(item, ignore_errors=True)
+                else:
+                    freed += item.stat().st_size
+                    item.unlink(missing_ok=True)
+            except OSError as e:
+                log.warning("уборка: %s не удалён: %s", item, e)
+    if config.LOG_DIR.is_dir():
+        limit = time.time() - config.LOG_KEEP_DAYS * 86400
+        for item in config.LOG_DIR.glob("*.log"):
+            try:
+                if item.stat().st_mtime < limit:
+                    freed += item.stat().st_size
+                    item.unlink(missing_ok=True)
+            except OSError:
+                pass
+    if comfy is not None:
+        comfy.clear_history()
+    return freed
+
+
 def process(job: dict, report, comfy, comfy_proc) -> dict:
     t0 = time.time()
     work = config.WORK_DIR / job["job_id"]

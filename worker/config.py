@@ -60,3 +60,7 @@ RUNPOD_API = os.environ.get("RUNPOD_API", "https://api.runpod.io")
 
 LANG_CODES = {"russian": "ru", "czech": "cs", "english": "en", "ukrainian": "uk", "polish": "pl",
               "german": "de", "slovak": "sk", "armenian": "hy"}
+
+# Уборка после каждого задания: файлы ComfyUI (output, temp) и старые логи.
+CLEAN_AFTER_JOB = os.environ.get("CLEAN_AFTER_JOB", "1") == "1"
+LOG_KEEP_DAYS = int(os.environ.get("LOG_KEEP_DAYS", "7"))
