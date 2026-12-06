@@ -198,7 +198,7 @@ def make_handler(mgr: JobManager):
                 return self._send(200, {
                     "ready": comfy_ok and "fasth3" in wfs and whisper_ready(),
                     "comfy": comfy_ok, "workflows": wfs, "whisper": whisper_ready(),
-                    "running": mgr.running, "queue": mgr.q.qsize(),
+                    "running": mgr.running, "queue": mgr.q.qsize(), "pod_id": config.POD_ID or None,
                     "comfyui_commit": Path("/opt/COMFYUI_COMMIT").read_text().strip() if Path("/opt/COMFYUI_COMMIT").exists() else None,
                 })
             if self.path == "/disk":

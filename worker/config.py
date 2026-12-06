@@ -23,7 +23,10 @@ COMFY_MANAGED = os.environ.get("COMFY_MANAGED", "1") == "1"  # воркер са
 STUDIO_DIR = Path(os.environ.get("STUDIO_DIR", "/workspace/studio"))
 BUILTIN_WORKFLOWS = Path(os.environ.get("BUILTIN_WORKFLOWS", Path(__file__).resolve().parent.parent / "workflows"))
 WORKFLOW_DIRS = [STUDIO_DIR / "workflows", BUILTIN_WORKFLOWS]
-JOBS_DIR = STUDIO_DIR / "jobs"
+# Несколько подов могут делить один сетевой том. У каждого своя папка заданий, иначе под после перезапуска
+# подхватит и переделает чужие задания. RUNPOD_POD_ID задаёт сам RunPod.
+POD_ID = "".join(c for c in os.environ.get("RUNPOD_POD_ID", "") if c.isalnum())
+JOBS_DIR = STUDIO_DIR / "jobs" / POD_ID if POD_ID else STUDIO_DIR / "jobs"
 WORK_DIR = Path(os.environ.get("WORK_DIR", "/tmp/studio"))
 LOG_DIR = Path(os.environ.get("LOG_DIR", "/workspace/logs"))
 
