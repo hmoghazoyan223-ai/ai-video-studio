@@ -64,3 +64,5 @@ LANG_CODES = {"russian": "ru", "czech": "cs", "english": "en", "ukrainian": "uk"
 # Уборка после каждого задания: файлы ComfyUI (output, temp) и старые логи.
 CLEAN_AFTER_JOB = os.environ.get("CLEAN_AFTER_JOB", "1") == "1"
 LOG_KEEP_DAYS = int(os.environ.get("LOG_KEEP_DAYS", "7"))
+# При старте пода удалять с тома остатки ручной установки (venv, .cache). Модели не затрагиваются.
+CLEAN_VOLUME_ON_START = os.environ.get("CLEAN_VOLUME_ON_START", "1") == "1"

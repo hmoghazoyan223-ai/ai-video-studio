@@ -214,6 +214,20 @@ def make_handler(mgr: JobManager):
             self._send(404, {"error": "нет такого адреса"})
 
         def do_POST(self):
+            if self.path == "/disk/clean":
+                if not self._authorized():
+                    return
+                try:
+                    names = self._body().get("targets")
+                except Exception:
+                    names = None
+                allowed = sorted(pipeline.CLEAN_TARGETS)
+                if not isinstance(names, list) or not names or any(n not in pipeline.CLEAN_TARGETS for n in names):
+                    return self._send(400, {"error": f"targets: список из {allowed}"})
+                if pipeline.clean_state["running"]:
+                    return self._send(409, {"error": "уборка уже идёт"})
+                threading.Thread(target=pipeline.clean_volume, args=(names,), daemon=True).start()
+                return self._send(202, {"started": names, "check": "GET /disk -> clean"})
             if self.path != "/jobs":
                 return self._send(404, {"error": "нет такого адреса"})
             if not self._authorized():
@@ -246,6 +260,9 @@ def main():
     mgr = JobManager(comfy, comfy_proc)
     threading.Thread(target=mgr.loop, daemon=True).start()
     threading.Thread(target=mgr.idle_watchdog, daemon=True).start()
+    started = pipeline.clean_volume_on_start()
+    if started:
+        log.info("уборка тома при старте: удаляю %s", started)
     log.info("воркер на порту %d; воркфлоу: %s; самоудаление: %s", config.PORT, workflows.available(), config.SELF_DELETE)
     ThreadingHTTPServer(("0.0.0.0", config.PORT), make_handler(mgr)).serve_forever()
 

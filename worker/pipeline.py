@@ -116,7 +116,59 @@ def disk_report() -> dict:
         "workspace_comfyui": sizes(ws / "ComfyUI"),
         "models": sizes(ws / "ComfyUI" / "models"),
         "comfy_output_temp": {n: sizes(config.COMFY_DIR / n) for n in ("output", "temp", "input")},
+        "model_files": big_files(ws / "ComfyUI" / "models"),
+        "other_models": big_files(ws / "models"),
+        "clean": clean_state,
     }
+
+
+# Что разрешено удалять с тома по запросу. Только эти имена — произвольный путь передать нельзя.
+CLEAN_TARGETS = {
+    "venv": Path("/workspace/venv"),        # старое окружение Python от ручной установки; контейнер использует своё
+    "cache": Path("/workspace/.cache"),     # кэш pip и загрузок
+}
+clean_state: dict = {"running": False, "done": [], "errors": []}
+
+
+def clean_volume(names: list) -> None:
+    """Удаляет разрешённые папки с тома. Запускается в отдельном потоке: на сетевом диске это минуты."""
+    clean_state.update(running=True, done=[], errors=[])
+    try:
+        for name in names:
+            path = CLEAN_TARGETS[name]
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path)
+                clean_state["done"].append(name)
+                log.info("с тома удалено: %s", path)
+            except OSError as e:
+                clean_state["errors"].append(f"{name}: {e}")
+                log.error("не удалено %s: %s", path, e)
+    finally:
+        clean_state["running"] = False
+
+
+def clean_volume_on_start() -> list:
+    """При старте: если на томе остались лишние папки, удаляет их в фоне. Возвращает, что начато."""
+    names = [n for n, path in CLEAN_TARGETS.items() if path.is_dir() and not path.is_symlink()]
+    if names and config.CLEAN_VOLUME_ON_START and not clean_state["running"]:
+        import threading
+        threading.Thread(target=clean_volume, args=(names,), daemon=True).start()
+        return names
+    return []
+
+
+def big_files(folder: Path, min_gb: float = 1.0) -> dict:
+    """Файлы от min_gb в папке (с подпапками): относительный путь -> ГБ."""
+    out = {}
+    if folder.is_dir():
+        for f in folder.rglob("*"):
+            try:
+                if f.is_file() and not f.is_symlink() and f.stat().st_size >= min_gb * 1024 ** 3:
+                    out[str(f.relative_to(folder))] = round(f.stat().st_size / 1024 ** 3, 2)
+            except OSError:
+                pass
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
 
 
 def cleanup_after_job(comfy=None) -> int:
