@@ -17,7 +17,14 @@ DEFAULTS = {1: (362, 15.0), 2: (124, 5.0)}
 
 
 class JobError(RuntimeError):
-    pass
+    """Задание не выполнено. kind говорит движку, чья это проблема:
+    content — ролик сгенерирован, но не прошёл проверку речи (дело в тексте или зерне);
+    input   — плохое задание (нет картинки, неверный job.json);
+    infra   — не сработал сам под (ComfyUI, память, модель, сбойный ролик)."""
+
+    def __init__(self, message: str, kind: str = "input"):
+        super().__init__(message)
+        self.kind = kind
 
 
 def validate(job: dict) -> dict:
@@ -228,7 +235,7 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
         issues = checks.technical(final, expect_seconds=config.TOTAL_SECONDS, tolerance=0.05,
                                   size=(config.OUT_W, config.OUT_H))
         if issues:
-            raise JobError("итоговый ролик: " + "; ".join(issues))
+            raise JobError("итоговый ролик: " + "; ".join(issues), kind="infra")
 
         words = meta1.pop("words") + [
             {"w": w["w"], "start": round(w["start"] + offset, 3), "end": round(w["end"] + offset, 3)}
@@ -279,6 +286,7 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
     have = workflows.available()
     image_name = None
     issues = []
+    kind = "infra"
     for attempt in range(1, config.MAX_ATTEMPTS + 1):
         name = "h3_full" if attempt == config.MAX_ATTEMPTS > 1 and "h3_full" in have else "fasth3"
         report(stage=f"part{n}" if attempt == 1 else "retry", part=n, attempt=attempt)
@@ -293,6 +301,7 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
             clip = comfy.run(filled, work / f"part{n}_a{attempt}.mp4", config.PART_TIMEOUT_MIN * 60)
         except ComfyError as e:
             issues = [str(e)]
+            kind = "infra"
             log.warning("часть %d, попытка %d: %s", n, attempt, e)
             if not comfy_proc.alive() or "дольше" in str(e) or not comfy.ready():
                 comfy_proc.restart()
@@ -301,6 +310,7 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
             continue
 
         issues = checks.technical(clip, expect_seconds=part["frames"] / config.FPS, tolerance=0.3)
+        kind = "infra" if issues else "content"   # битый ролик — вопрос к поду; дальше идут проверки речи
         words, match = [], None
         if not issues and config.CHECK_SPEECH:
             words = checks.transcribe(clip, job["language"])
@@ -314,4 +324,4 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
             return clip, {"model": name, "seed": seed, "attempt": attempt, "speech_match": match,
                           "seconds": round(time.time() - t_part), "words": words}
         log.warning("часть %d, попытка %d — брак: %s", n, attempt, "; ".join(issues))
-    raise JobError(f"часть {n} не прошла проверку за {config.MAX_ATTEMPTS} попытки: {'; '.join(issues)}")
+    raise JobError(f"часть {n} не прошла проверку за {config.MAX_ATTEMPTS} попытки: {'; '.join(issues)}", kind=kind)

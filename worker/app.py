@@ -121,7 +121,8 @@ class JobManager:
                 job.update(status="done", stage="done", error=None)
             except Exception as e:
                 log.error("%s ошибка: %s\n%s", job_id, e, traceback.format_exc())
-                job.update(status="failed", stage="failed", error={"message": str(e)[:2000], "type": type(e).__name__})
+                job.update(status="failed", stage="failed", error={"message": str(e)[:2000], "type": type(e).__name__,
+                                  "kind": getattr(e, "kind", None) or "infra"})
             job["finished"] = time.time()
             self._save(job)
             pipeline.write_result(job)
