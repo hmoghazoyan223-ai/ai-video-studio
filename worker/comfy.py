@@ -30,7 +30,8 @@ class ComfyProcess:
         if not config.COMFY_MANAGED:
             return
         config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        logfile = open(config.LOG_DIR / f"comfy_{datetime.now():%Y%m%d_%H%M%S}.log", "ab")
+        pod = f"{config.POD_ID}_" if config.POD_ID else ""   # том общий: у каждого пода свой файл лога
+        logfile = open(config.LOG_DIR / f"comfy_{pod}{datetime.now():%Y%m%d_%H%M%S}.log", "ab")
         listen = "0.0.0.0" if config.COMFY_PUBLIC else "127.0.0.1"
         cmd = [sys.executable, "main.py", "--listen", listen, "--port", str(config.COMFY_PORT)]
         if config.COMFY_PUBLIC:

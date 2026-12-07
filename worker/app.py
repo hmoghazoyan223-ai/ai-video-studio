@@ -43,11 +43,24 @@ class JobManager:
         return config.JOBS_DIR / f"{job_id}.json"
 
     def _save(self, job):
+        config.JOBS_DIR.mkdir(parents=True, exist_ok=True)   # том общий: папка должна быть на месте при любой записи
         tmp = self._path(job["job_id"]).with_suffix(".tmp")
         tmp.write_text(json.dumps(job, ensure_ascii=False))
         tmp.replace(self._path(job["job_id"]))
 
     def _restore(self):
+        root = config.STUDIO_DIR / "jobs"            # папки заданий удалённых подов: старше 7 дней — убрать
+        for other in (root.iterdir() if root.is_dir() else []):
+            if other.is_dir() and other != config.JOBS_DIR:   # задания чужих подов не читаем, только чистим старое
+                try:
+                    for f in other.glob("*.json"):
+                        if time.time() - f.stat().st_mtime > 7 * 86400:
+                            f.unlink(missing_ok=True)
+                    # пустую папку убираем, только если её давно никто не трогал: свежая может быть у работающего пода
+                    if not any(other.iterdir()) and time.time() - other.stat().st_mtime > 7 * 86400:
+                        other.rmdir()
+                except OSError:
+                    pass
         for old in config.JOBS_DIR.glob("*.json"):  # файлы заданий старше 7 дней не нужны
             if time.time() - old.stat().st_mtime > 7 * 86400:
                 old.unlink(missing_ok=True)
@@ -199,7 +212,7 @@ def make_handler(mgr: JobManager):
                 return self._send(200, {
                     "ready": comfy_ok and "fasth3" in wfs and whisper_ready(),
                     "comfy": comfy_ok, "workflows": wfs, "whisper": whisper_ready(),
-                    "running": mgr.running, "queue": mgr.q.qsize(), "pod_id": config.POD_ID or None,
+                    "running": mgr.running, "queue": mgr.q.qsize(), "pod_id": config.POD_ID or None, "worker_version": config.WORKER_VERSION,
                     "comfyui_commit": Path("/opt/COMFYUI_COMMIT").read_text().strip() if Path("/opt/COMFYUI_COMMIT").exists() else None,
                 })
             if self.path == "/disk":
