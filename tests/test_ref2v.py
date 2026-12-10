@@ -104,14 +104,14 @@ def main():
     check(health["ready"] and health["queue"] == 0 and health["running"] is None, f"health: ready, queue, running")
     r = send(put(1, job(1)))
     msg = r.json().get("error", "")
-    check(r.status_code == 400 and "/workspace/ComfyUI/models/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors" in msg,
+    check(r.status_code == 400 and "/workspace/ComfyUI/models/diffusion_models/fasth3_omniref_8step_pruned_int8_convrot.safetensors" in msg,
           f"400 с файлом и папкой: {msg}")
     check(not fake_comfy.STATE["ref2v"], "ComfyUI не вызывался")
     story = {"story_id": "42", "part1": {"prompt": "integrated_multimodal_description: x", "image_b64": "AA=="},
              "part2": {"prompt": "integrated_multimodal_description: y"}}
     check(pipeline.validate(json.loads(json.dumps(story))).get("kind") is None, "обычное задание проверяется как раньше")
 
-    for folders, name in ref2v.MODELS:
+    for folders, name in (*ref2v.models_for("fast"), *ref2v.models_for("full")):
         p = config.COMFY_DIR / "models" / folders[0] / name
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
@@ -120,7 +120,9 @@ def main():
     for over, word in (({"prompt": "  "}, "prompt"), ({"seed": 0}, "seed"), ({"seed": 2147483648}, "seed"),
                        ({"seed": "1"}, "seed"), ({"source_key": ""}, "source_key"), ({"result_key": "../x.mp4"}, "result_key"),
                        ({"result_key": "variants/12/source.mp4"}, "source_key"), ({"length_s": 15.2}, "length_s"),
-                       ({"length_s": None}, "length_s"), ({"kind": "other"}, "kind")):
+                       ({"length_s": None}, "length_s"), ({"kind": "other"}, "kind"),
+                       ({"preset": "turbo"}, "preset"), ({"steps": 3}, "steps"), ({"steps": 8.0}, "steps"),
+                       ({"resolution": 560}, "resolution"), ({"resolution": 1024}, "resolution"), ({"cfg": 0}, "cfg")):
         r = send(put(2, job(2, **over)))
         check(r.status_code == 400 and word in r.json()["error"], f"400: {r.json()['error']}")
     r = send(job(3))
@@ -143,7 +145,11 @@ def main():
     check(run["prompt"] == PROMPT, "промпт дошёл до воркфлоу без изменений")
     check(run["seed"] == 1934402117, "seed из задания")
     h3 = run["wf"]["10"]["inputs"]
-    check((h3["width"], h3["height"], h3["length"]) == (768, 1344, 158), f"кадр и длина генерации: {h3['width']}x{h3['height']}, {h3['length']}")
+    check((h3["width"], h3["height"], h3["length"]) == (544, 960, 158), f"кадр и длина генерации: {h3['width']}x{h3['height']}, {h3['length']}")
+    wf = run["wf"]
+    check(wf["1"]["inputs"]["unet_name"].startswith("fasth3_omniref") and wf["12"]["inputs"]["sampler_name"] == "euler"
+          and wf["13"]["inputs"]["steps"] == 8 and wf["14"]["class_type"] == "BasicGuider"
+          and wf["13"]["inputs"]["model"] == wf["14"]["inputs"]["model"] == ["42", 0], "по умолчанию — preset fast, 8 шагов")
     refs = [k for k in h3 if k.startswith("ref_")]
     check(sorted(refs) == ["ref_image_size", "ref_video_audios.ref_video_audio_0", "ref_videos.ref_video_0"],
           f"ровно один референс — исходный ролик: {refs}")
@@ -183,7 +189,25 @@ def main():
     wait_done(send(story).json()["job_id"])  # обычное задание: упадёт на пустой картинке, но до этого сменит вид
     check(fake_comfy.STATE["free"] == 1, "перед обычным заданием после ref2v модели выгружены")
 
-    print("7. восстановление после перезапуска")
+    print("7. preset full и поля steps, resolution, cfg")
+    st = wait_done(send(put(7, job(7, preset="full", length_s=2.0))).json()["job_id"])
+    wf = fake_comfy.STATE["ref2v"][-1]["wf"]
+    check(st["status"] == "done" and wf["1"]["inputs"]["unet_name"].startswith("minimax_h3_ref2va")
+          and wf["13"]["inputs"]["steps"] == 20 and (wf["10"]["inputs"]["width"], wf["10"]["inputs"]["height"]) == (768, 1344)
+          and "42" not in wf, "full — прежние настройки")
+    st = wait_done(send(put(8, job(8, steps=12, resolution=480, cfg=2.5, length_s=2.0))).json()["job_id"])
+    wf = fake_comfy.STATE["ref2v"][-1]["wf"]
+    check(st["status"] == "done" and wf["13"]["inputs"]["steps"] == 12 and wf["10"]["inputs"]["width"] == 480
+          and wf["14"]["class_type"] == "CFGGuider" and wf["14"]["inputs"]["cfg"] == 2.5
+          and wf["17"]["class_type"] == "ConditioningZeroOut", f"поля задания применены: {st['error']}")
+    check(fake_comfy.STATE["free"] == 3, f"смена preset тоже выгружает модели: {fake_comfy.STATE['free']}")
+    (config.COMFY_DIR / "models" / "diffusion_models" / ref2v.PRESETS["fast"]["model"]).unlink()
+    r = send(put(9, job(9)))
+    check(r.status_code == 400 and "fasth3_omniref" in r.json()["error"], "нет файла fast — отказ, на full не переключается")
+    r = send(put(10, job(10, preset="full", length_s=2.0)))
+    check(r.status_code == 202 and wait_done(r.json()["job_id"])["status"] == "done", "full при этом работает")
+
+    print("8. восстановление после перезапуска")
     mgr = app.JobManager(None, None)
     check("variants-12-1" in mgr.by_story and "42" in mgr.by_story, "ключи повтора восстановлены")
     print("\nВСЕ ПРОВЕРКИ ref2v ПРОЙДЕНЫ")

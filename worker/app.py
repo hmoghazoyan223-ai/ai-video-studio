@@ -87,7 +87,7 @@ class JobManager:
             data = pipeline.load_from_storage(sid, data["job_key"])
         if isinstance(data, dict) and data.get("kind"):
             job = ref2v.validate(data)
-            missing = ref2v.missing_models()
+            missing = ref2v.missing_models(ref2v.settings(job)["preset"])
             if missing:  # нет модели — отказ сразу (400 с причиной), в очередь не ставим
                 log.error(ref2v.missing_message(missing))
                 raise pipeline.JobError(ref2v.missing_message(missing), kind="infra")
@@ -139,10 +139,12 @@ class JobManager:
                     self.comfy_proc.restart()
                 self.comfy.wait_ready()
                 kind = job.get("kind") or "story"
+                if kind == ref2v.KIND:  # fast и full — разные диффузионные модели
+                    kind = f"{kind}:{ref2v.settings(job)['preset']}"
                 if self.last_kind not in (None, kind):  # H3 fl2va и ref2va по очереди, не вместе
                     self.comfy.free()
                 self.last_kind = kind
-                handler = ref2v if kind == ref2v.KIND else pipeline
+                handler = ref2v if job.get("kind") == ref2v.KIND else pipeline
                 job["result"] = handler.process(job, report, self.comfy, self.comfy_proc)
                 job.update(status="done", stage="done", error=None)
             except Exception as e:
