@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 OUT = Path(tempfile.mkdtemp(prefix="fakecomfy_"))
-STATE = {"history": {}, "uploads": [], "runs": [], "fail_first": int(os.environ.get("FAIL_FIRST", "0"))}
+STATE = {"history": {}, "uploads": [], "runs": [], "ref2v": [], "free": 0, "fail_first": int(os.environ.get("FAIL_FIRST", "0"))}
 
 
 def make_clip(path: Path, seconds: float, w: int, h: int):
@@ -23,7 +23,23 @@ def make_clip(path: Path, seconds: float, w: int, h: int):
                     "-ac", "2", str(path)], check=True, capture_output=True)
 
 
+def generate_ref2v(pid: str, wf: dict):
+    h3 = next(n["inputs"] for n in wf.values() if n["class_type"] == "MiniMaxH3ReferenceToVideo")
+    seed = next(n["inputs"]["noise_seed"] for n in wf.values() if n["class_type"] == "RandomNoise")
+    save = next(k for k, n in wf.items() if n["class_type"] == "SaveVideo")
+    name = f"ref2v_{len(STATE['ref2v']):04d}.mp4"
+    (OUT / "video").mkdir(exist_ok=True)
+    make_clip(OUT / "video" / name, h3["length"] / 24, h3["width"], h3["height"])
+    STATE["ref2v"].append({"wf": wf, "prompt": h3["prompt"], "seed": seed})
+    # как настоящий ComfyUI: LoadVideo первым кладёт в outputs превью исходного ролика
+    STATE["history"][pid] = {"status": {"completed": True, "status_str": "success"},
+                             "outputs": {"20": {"images": [{"filename": "source.mp4", "subfolder": "", "type": "input"}]},
+                                         save: {"images": [{"filename": name, "subfolder": "video", "type": "output"}]}}}
+
+
 def generate(pid: str, wf: dict):
+    if any(n["class_type"] == "MiniMaxH3ReferenceToVideo" for n in wf.values()):
+        return generate_ref2v(pid, wf)
     inputs = {k: v for node in wf.values() if node["class_type"] != "Note" for k, v in node.get("inputs", {}).items()}
     frames = inputs.get("length")
     seconds = (frames / 24) if frames else ({15: 362, 5: 124}.get(int(inputs.get("duration", 5)), 124) / 24)
@@ -84,6 +100,9 @@ class H(BaseHTTPRequestHandler):
             pid = uuid.uuid4().hex
             generate(pid, wf)
             return self._json({"prompt_id": pid, "number": 1})
+        if self.path == "/free":
+            STATE["free"] += 1
+            return self._json({})
         if self.path == "/interrupt":
             return self._json({})
         self._json({"error": "nf"}, 404)

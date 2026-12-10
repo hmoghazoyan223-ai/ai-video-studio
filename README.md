@@ -13,6 +13,7 @@ tools/studio.py            ручная работа с подом с вашег
 examples/pharmacy/         тестовое задание (аптека) — шаблон MiniMax H3
 tests/                     проверка воркера без видеокарты (поддельный ComfyUI)
 .github/workflows/build.yml  тесты + сборка образа в GHCR при каждом push в main
+docs/REF2V.md              задания ref2v (другой облик готового ролика): модели, выпуск и откат; контракт — VARIANTS_CONTRACT.md
 ```
 
 ---
@@ -31,13 +32,14 @@ tests/                     проверка воркера без видеока
    ```
    Папка `.github` обязательна: в ней сборка. При загрузке через браузер её легко потерять, поэтому лучше через git.
 3. Вкладка **Actions** → `build-image`. Сначала около 2 минут идут тесты, потом 30–60 минут собирается образ.
-   Нужно, чтобы обе части стали зелёными. Образ: `ghcr.io/<ваш_логин>/ai-video-studio:latest`.
+   Нужно, чтобы обе части стали зелёными. Образ: `ghcr.io/<ваш_логин>/ai-video-studio:<хеш коммита>`.
 4. Пакет по умолчанию приватный, и RunPod его не скачает. Сделайте его публичным: `https://github.com/<ВАШ_ЛОГИН>?tab=packages`
    → `ai-video-studio` → **Package settings** → **Change visibility** → Public.
    Секретов в образе нет: все ключи передаются через переменные пода. Если пакет должен остаться приватным,
    добавьте в RunPod Settings → Container Registry Auth GitHub-токен с правом `read:packages`.
 
-Каждый следующий `git push` в `main` пересобирает образ сам.
+Каждый следующий `git push` в `main` пересобирает образ сам. Тег `:latest` сборка не перезаписывает:
+на новый образ под переводят вручную (см. `docs/REF2V.md`, «Выпуск нового образа и откат»).
 
 ## 2. Cloudflare R2: ключи для загрузки роликов (один раз)
 
@@ -58,7 +60,7 @@ RunPod → Pods → Deploy:
 | --- | --- |
 | Network Volume | `s0kg3dur4q` (EUR-IS-1) |
 | GPU | A100 SXM 80GB |
-| Container Image | `ghcr.io/<ваш_логин>/ai-video-studio:latest` |
+| Container Image | `ghcr.io/<ваш_логин>/ai-video-studio:<хеш коммита>` |
 | Container Disk | 50 GB |
 | Expose HTTP Ports | `8000,8188` |
 
@@ -164,4 +166,5 @@ studio/stories/<story_id>/start2.jpg
 ```bash
 pip install requests        # и ffmpeg в системе
 python tests/test_e2e.py
+python tests/test_ref2v.py
 ```

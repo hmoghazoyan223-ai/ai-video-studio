@@ -25,6 +25,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: pip install requests
       - run: python tests/test_e2e.py
+      - run: python tests/test_ref2v.py
 
   build:
     needs: test
@@ -58,6 +59,6 @@ jobs:
           build-args: |
             COMFYUI_REF=${{ inputs.comfyui_ref || '9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac' }}
           tags: |
-            ${{ steps.img.outputs.name }}:latest
             ${{ steps.img.outputs.name }}:${{ github.sha }}
-      - run: echo "Образ готов — ${{ steps.img.outputs.name }}:latest"
+      # тег :latest не перезаписывается: на новый образ под переводят вручную (docs/REF2V.md)
+      - run: echo "Образ готов — ${{ steps.img.outputs.name }}:${{ github.sha }}"

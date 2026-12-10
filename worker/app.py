@@ -20,7 +20,7 @@ from pathlib import Path
 
 import requests
 
-from . import config, pipeline, workflows
+from . import config, pipeline, ref2v, workflows
 from .comfy import ComfyClient, ComfyProcess
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
@@ -34,6 +34,7 @@ class JobManager:
         self.q = queue.Queue()
         self.lock = threading.Lock()
         self.running = None
+        self.last_kind = None  # вид прошлого задания: при смене выгружаем модели
         self.last_activity = time.time()
         config.JOBS_DIR.mkdir(parents=True, exist_ok=True)
         self._restore()
@@ -84,7 +85,14 @@ class JobManager:
             if old and self.jobs[old]["status"] != "failed":
                 return self.jobs[old], False  # повтор: не читаем хранилище заново
             data = pipeline.load_from_storage(sid, data["job_key"])
-        job = pipeline.validate(data)
+        if isinstance(data, dict) and data.get("kind"):
+            job = ref2v.validate(data)
+            missing = ref2v.missing_models()
+            if missing:  # нет модели — отказ сразу (400 с причиной), в очередь не ставим
+                log.error(ref2v.missing_message(missing))
+                raise pipeline.JobError(ref2v.missing_message(missing), kind="infra")
+        else:
+            job = pipeline.validate(data)
         with self.lock:
             old = self.by_story.get(job["story_id"])
             if old and self.jobs[old]["status"] != "failed":
@@ -130,7 +138,12 @@ class JobManager:
                 if not self.comfy_proc.alive():
                     self.comfy_proc.restart()
                 self.comfy.wait_ready()
-                job["result"] = pipeline.process(job, report, self.comfy, self.comfy_proc)
+                kind = job.get("kind") or "story"
+                if self.last_kind not in (None, kind):  # H3 fl2va и ref2va по очереди, не вместе
+                    self.comfy.free()
+                self.last_kind = kind
+                handler = ref2v if kind == ref2v.KIND else pipeline
+                job["result"] = handler.process(job, report, self.comfy, self.comfy_proc)
                 job.update(status="done", stage="done", error=None)
             except Exception as e:
                 log.error("%s ошибка: %s\n%s", job_id, e, traceback.format_exc())
@@ -138,7 +151,10 @@ class JobManager:
                                   "kind": getattr(e, "kind", None) or "infra"})
             job["finished"] = time.time()
             self._save(job)
-            pipeline.write_result(job)
+            if job.get("kind") == ref2v.KIND:
+                ref2v.write_result(job, self.public(job))
+            else:
+                pipeline.write_result(job)
             if config.CLEAN_AFTER_JOB:
                 try:
                     freed = pipeline.cleanup_after_job(self.comfy)
@@ -274,6 +290,9 @@ def main():
     mgr = JobManager(comfy, comfy_proc)
     threading.Thread(target=mgr.loop, daemon=True).start()
     threading.Thread(target=mgr.idle_watchdog, daemon=True).start()
+    missing = ref2v.missing_models()
+    if missing:
+        log.warning(ref2v.missing_message(missing))
     started = pipeline.clean_volume_on_start()
     if started:
         log.info("уборка тома при старте: удаляю %s", started)
