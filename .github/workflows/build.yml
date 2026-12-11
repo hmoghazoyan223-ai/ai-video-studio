@@ -57,7 +57,7 @@ jobs:
           push: true
           build-args: |
             COMFYUI_REF=${{ inputs.comfyui_ref || '9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac' }}
+          # без :latest: поды на прежнем теге не меняются, новый образ включают по хешу коммита
           tags: |
-            ${{ steps.img.outputs.name }}:latest
             ${{ steps.img.outputs.name }}:${{ github.sha }}
-      - run: echo "Образ готов — ${{ steps.img.outputs.name }}:latest"
+      - run: echo "Образ готов — ${{ steps.img.outputs.name }}:${{ github.sha }}"

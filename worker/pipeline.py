@@ -1,7 +1,9 @@
 """Один ролик: картинки → часть 1 → часть 2 → склейка → проверки → слова → загрузка.
+Задание без part2 — ролик из одной части: часть 1 → проверки → слова → загрузка, без продолжения и склейки.
 Брак переделывается сразу: новый seed, на последней попытке — полная H3 (если её воркфлоу есть)."""
 import base64
 import logging
+import math
 import random
 import shutil
 import time
@@ -14,6 +16,7 @@ from .comfy import ComfyError
 
 log = logging.getLogger("pipeline")
 DEFAULTS = {1: (362, 15.0), 2: (124, 5.0)}
+SINGLE_FRAMES = range(56, 363, 17)  # длины ролика из одной части: сетка 17k+5
 
 
 class JobError(RuntimeError):
@@ -35,7 +38,8 @@ def validate(job: dict) -> dict:
         raise JobError("нет story_id")
     job.setdefault("language", "Russian")
     job.setdefault("lines", [])
-    for n in (1, 2):
+    parts = (1, 2) if "part2" in job else (1,)
+    for n in parts:
         part = job.get(f"part{n}")
         if not isinstance(part, dict):
             raise JobError(f"нет part{n}")
@@ -48,8 +52,10 @@ def validate(job: dict) -> dict:
             raise JobError("нет картинки части 1 (image, image_url или image_b64)")
         part.setdefault("frames", DEFAULTS[n][0])
         part.setdefault("seconds", DEFAULTS[n][1])
+    if parts == (1,) and job["part1"]["frames"] not in SINGLE_FRAMES:
+        raise JobError("part1.frames ролика из одной части — 17k+5, от 56 до 362")
     for ln in job["lines"]:
-        if not isinstance(ln, dict) or ln.get("part") not in (1, 2) or not ln.get("text"):
+        if not isinstance(ln, dict) or ln.get("part") not in parts or not ln.get("text"):
             raise JobError("lines: каждый элемент {part: 1|2, speaker, text}")
     return job
 
@@ -217,6 +223,8 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     try:
+        if "part2" not in job:
+            return _process_single(job, work, t0, report, comfy, comfy_proc)
         img1 = media.prepare_image(_fetch_image(job, 1, work / "src1"), work / "start1.png")
         clip1, meta1 = _make_part(1, job, img1, work, report, comfy, comfy_proc)
 
@@ -245,8 +253,7 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
         all_text = " ".join(ln["text"] for ln in job["lines"])
 
         report(stage="uploading")
-        key = f"{job['folder']}/raw.mp4" if job.get("folder") else (job.get("key") or f"{config.R2_PREFIX}/{job['story_id']}.mp4")
-        up = storage.upload(final, key)
+        up = storage.upload(final, _result_key(job))
         info = media.probe(final)
         return {
             "video_url": up["url"], "url_expires": up["url_expires"], "key": up["key"], "bucket": up["bucket"],
@@ -258,6 +265,50 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
         }
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _result_key(job: dict) -> str:
+    return f"{job['folder']}/raw.mp4" if job.get("folder") else (job.get("key") or f"{config.R2_PREFIX}/{job['story_id']}.mp4")
+
+
+def single_sizes(width: int, height: int) -> tuple:
+    """Кадр генерации и итоговый кадр ролика из одной части по стартовой картинке.
+    Вертикальная — как у историй (9:16). Квадратная или горизонтальная — её пропорции при той же площади."""
+    if height > width:
+        return (config.GEN_W, config.GEN_H), (config.OUT_W, config.OUT_H)
+    ratio, area = width / height, config.GEN_W * config.GEN_H
+    gen = tuple(round(math.sqrt(area * r) / 32) * 32 for r in (ratio, 1 / ratio))
+    return gen, (round(config.OUT_W * ratio / 2) * 2, config.OUT_W)
+
+
+def _process_single(job: dict, work: Path, t0: float, report, comfy, comfy_proc) -> dict:
+    src = _fetch_image(job, 1, work / "src1")
+    picture = media.probe(src)
+    gen, out = single_sizes(picture["width"], picture["height"])
+    image = media.prepare_image(src, work / "start1.png", gen)
+    seconds = job["part1"]["frames"] / config.FPS
+    # воркфлоу с узлом длительности считает кадры из секунд: даём точные, а не округлённые вверх из задания
+    clip, meta = _make_part(1, job, image, work, report, comfy, comfy_proc, size=gen, seconds=seconds)
+
+    report(stage="checking")
+    final = media.finish(clip, work / "final.mp4", out, seconds)
+    issues = checks.technical(final, expect_seconds=seconds, tolerance=0.05, size=out)
+    if issues:
+        raise JobError("итоговый ролик: " + "; ".join(issues), kind="infra")
+    words = [w for w in meta.pop("words") if w["start"] < seconds]
+    all_text = " ".join(ln["text"] for ln in job["lines"])
+
+    report(stage="uploading")
+    up = storage.upload(final, _result_key(job))
+    info = media.probe(final)
+    return {
+        "video_url": up["url"], "url_expires": up["url_expires"], "key": up["key"], "bucket": up["bucket"],
+        "duration": round(info["duration"], 3), "width": info["width"], "height": info["height"],
+        "part1": meta,
+        "speech_match": checks.speech_match(all_text, words) if config.CHECK_SPEECH else None,
+        "words": words,
+        "seconds_total": round(time.time() - t0),
+    }
 
 
 def _fetch_image(job: dict, n: int, dst: Path) -> Path:
@@ -280,7 +331,7 @@ def _fetch_image(job: dict, n: int, dst: Path) -> Path:
     return dst
 
 
-def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speech_until=None):
+def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speech_until=None, size=None, seconds=None):
     part = job[f"part{n}"]
     expected = " ".join(ln["text"] for ln in job["lines"] if ln["part"] == n)
     have = workflows.available()
@@ -297,7 +348,7 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
                 image_name = comfy.upload_image(image)
             wf, mapping = workflows.load(name)
             filled = workflows.fill(wf, mapping, prompt=part["prompt"], image=image_name,
-                                    frames=part["frames"], seconds=part["seconds"], seed=seed)
+                                    frames=part["frames"], seconds=seconds or part["seconds"], seed=seed, size=size)
             clip = comfy.run(filled, work / f"part{n}_a{attempt}.mp4", config.PART_TIMEOUT_MIN * 60)
         except ComfyError as e:
             issues = [str(e)]

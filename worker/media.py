@@ -36,9 +36,9 @@ def probe(path: Path) -> dict:
     }
 
 
-def prepare_image(src: Path, dst: Path) -> Path:
+def prepare_image(src: Path, dst: Path, size=None) -> Path:
     """Обрезка по центру до кадра генерации (без растягивания лиц)."""
-    w, h = config.GEN_W, config.GEN_H
+    w, h = size or (config.GEN_W, config.GEN_H)
     run("-i", src, "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}", "-frames:v", "1", dst)
     return dst
 
@@ -46,6 +46,15 @@ def prepare_image(src: Path, dst: Path) -> Path:
 def last_frame(video: Path, dst: Path) -> Path:
     run("-sseof", "-0.2", "-i", video, "-frames:v", "1", "-update", "1", dst)
     return dst
+
+
+def finish(clip: Path, out: Path, size: tuple, seconds: float) -> Path:
+    """Итог ролика из одной части: кадр size, частота FPS, без склейки."""
+    w, h = size
+    run("-i", clip, "-vf", f"scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={config.FPS}",
+        "-map", "0:v:0", "-map", "0:a:0", "-t", f"{seconds:.3f}", "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", out)
+    return out
 
 
 def concat(part1: Path, part2: Path, out: Path, *, part2_continues: bool) -> Path:

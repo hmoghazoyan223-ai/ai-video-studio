@@ -26,7 +26,10 @@ def make_clip(path: Path, seconds: float, w: int, h: int):
 def generate(pid: str, wf: dict):
     inputs = {k: v for node in wf.values() if node["class_type"] != "Note" for k, v in node.get("inputs", {}).items()}
     frames = inputs.get("length")
-    seconds = (frames / 24) if frames else ({15: 362, 5: 124}.get(int(inputs.get("duration", 5)), 124) / 24)
+    if not frames:  # как Math Expression настоящего шаблона: секунды → кадры вверх до сетки 17k+5
+        n = max(5, round(float(inputs.get("duration", 5)) * 24))
+        frames = n + (5 - n % 17) % 17
+    seconds = frames / 24
     if STATE["fail_first"] > 0:
         STATE["fail_first"] -= 1
         seconds -= 2  # брак
@@ -34,7 +37,7 @@ def generate(pid: str, wf: dict):
     (OUT / "video").mkdir(exist_ok=True)
     make_clip(OUT / "video" / name, seconds, inputs.get("width", 768), inputs.get("height", 1376))
     STATE["runs"].append({"prompt": inputs.get("text", ""), "seconds": seconds, "seed": inputs.get("noise_seed"),
-                          "image": inputs.get("image")})
+                          "image": inputs.get("image"), "size": (inputs.get("width"), inputs.get("height"))})
     STATE["history"][pid] = {"status": {"completed": True, "status_str": "success"},
                              "outputs": {"20": {"images": [{"filename": name, "subfolder": "video", "type": "output"}],
                                                 "animated": [True]}}}

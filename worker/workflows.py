@@ -100,7 +100,7 @@ def load(name: str):
     return wf, mapping_for(name, wf)
 
 
-def fill(wf: dict, mapping: dict, *, prompt: str, image: str, frames: int, seconds: float, seed: int) -> dict:
+def fill(wf: dict, mapping: dict, *, prompt: str, image: str, frames: int, seconds: float, seed: int, size=None) -> dict:
     out = copy.deepcopy(wf)
 
     def put(key, value):
@@ -115,8 +115,9 @@ def fill(wf: dict, mapping: dict, *, prompt: str, image: str, frames: int, secon
     put("frames", frames)
     put("duration", seconds)
     put("seed", seed)
-    put("width", config.GEN_W)
-    put("height", config.GEN_H)
+    width, height = size or (config.GEN_W, config.GEN_H)
+    put("width", width)
+    put("height", height)
     put("megapixels", round(config.GEN_W * config.GEN_H / 1e6, 2))  # 768×1376 → 1.06
     return out
 
