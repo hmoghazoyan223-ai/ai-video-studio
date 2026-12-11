@@ -34,7 +34,6 @@ class JobManager:
         self.q = queue.Queue()
         self.lock = threading.Lock()
         self.running = None
-        self.last_kind = None  # вид прошлого задания: при смене выгружаем модели
         self.last_activity = time.time()
         config.JOBS_DIR.mkdir(parents=True, exist_ok=True)
         self._restore()
@@ -85,7 +84,8 @@ class JobManager:
             if old and self.jobs[old]["status"] != "failed":
                 return self.jobs[old], False  # повтор: не читаем хранилище заново
             data = pipeline.load_from_storage(sid, data["job_key"])
-        if isinstance(data, dict) and data.get("kind"):
+        # ref2v узнаётся по kind или по имени <n>.job.json; всё остальное — обычное задание, как раньше
+        if isinstance(data, dict) and (data.get("kind") == ref2v.KIND or str(data.get("job_key", "")).endswith(".job.json")):
             job = ref2v.validate(data)
             missing = ref2v.missing_models(ref2v.settings(job)["preset"])
             if missing:  # нет модели — отказ сразу (400 с причиной), в очередь не ставим
@@ -138,12 +138,6 @@ class JobManager:
                 if not self.comfy_proc.alive():
                     self.comfy_proc.restart()
                 self.comfy.wait_ready()
-                kind = job.get("kind") or "story"
-                if kind == ref2v.KIND:  # fast и full — разные диффузионные модели
-                    kind = f"{kind}:{ref2v.settings(job)['preset']}"
-                if self.last_kind not in (None, kind):  # H3 fl2va и ref2va по очереди, не вместе
-                    self.comfy.free()
-                self.last_kind = kind
                 handler = ref2v if job.get("kind") == ref2v.KIND else pipeline
                 job["result"] = handler.process(job, report, self.comfy, self.comfy_proc)
                 job.update(status="done", stage="done", error=None)
@@ -163,6 +157,10 @@ class JobManager:
                     log.info("%s уборка: освобождено %.1f МБ", job_id, freed / 1e6)
                 except Exception as e:
                     log.warning("уборка не удалась: %s", e)
+            if job.get("kind") == ref2v.KIND:
+                with self.q.mutex:
+                    queued = self.q.queue[0] if self.q.queue else None
+                ref2v.after_job(self.comfy, self.jobs.get(queued))
             self.running = None
             self.last_activity = time.time()
 

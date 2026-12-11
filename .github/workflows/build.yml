@@ -30,6 +30,7 @@ jobs:
       - run: pip install requests
       - run: python tests/test_e2e.py
       - run: python tests/test_ref2v.py
+      - run: python tests/test_story_frozen.py
 
   build:
     needs: test

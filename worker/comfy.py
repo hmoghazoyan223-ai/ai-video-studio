@@ -85,23 +85,7 @@ class ComfyClient:
         r.raise_for_status()
         return r.json()["name"]
 
-    def upload_video(self, path: Path, name: str) -> str:
-        """Кладёт ролик в input ComfyUI (адрес «upload/image» принимает любые файлы)."""
-        with open(path, "rb") as f:
-            r = requests.post(f"{self.url}/upload/image", files={"image": (name, f, "video/mp4")},
-                              data={"overwrite": "true"}, timeout=120)
-        if not r.ok:
-            raise ComfyError(f"ComfyUI не принял исходный ролик: {r.status_code}")
-        return r.json()["name"]
-
-    def free(self):
-        """Просит ComfyUI выгрузить модели из видеопамяти (перед сменой вида задания)."""
-        try:
-            requests.post(f"{self.url}/free", json={"unload_models": True, "free_memory": True}, timeout=30)
-        except requests.RequestException as e:
-            log.warning("модели не выгружены: %s", e)
-
-    def run(self, workflow: dict, out_path: Path, timeout_s: int, output_node: str = None) -> Path:
+    def run(self, workflow: dict, out_path: Path, timeout_s: int) -> Path:
         """Ставит workflow в очередь, ждёт результата и скачивает видео в out_path."""
         r = requests.post(f"{self.url}/prompt", json={"prompt": workflow, "client_id": str(uuid.uuid4())}, timeout=60)
         resp = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
@@ -126,10 +110,7 @@ class ComfyClient:
                 raise ComfyError(f"генерация дольше {timeout_s // 60} мин")
             time.sleep(3)
         log.info("сгенерировано за %.0f с", time.time() - t0)
-        outputs = item.get("outputs", {})
-        if output_node:  # LoadVideo тоже кладёт превью ИСХОДНОГО ролика в outputs — берём только узел результата
-            outputs = {output_node: outputs.get(output_node, {})}
-        video = self._find_video(outputs)
+        video = self._find_video(item.get("outputs", {}))
         if not video:
             raise ComfyError("в результате нет видеофайла")
         params = {"filename": video["filename"], "subfolder": video.get("subfolder", ""), "type": video.get("type", "output")}

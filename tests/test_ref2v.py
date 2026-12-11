@@ -23,7 +23,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import fake_comfy  # noqa: E402
-from worker import app, config, pipeline, ref2v  # noqa: E402
+from worker import app, config, media, pipeline, ref2v  # noqa: E402
 
 API = "http://127.0.0.1:18001"
 AUTH = {"Authorization": "Bearer test-token"}
@@ -86,6 +86,16 @@ def wait_done(job_id, timeout=300):
             return st
         time.sleep(0.2)
     raise AssertionError("задание не завершилось")
+
+
+def idle():
+    """Ждёт, пока воркер закончит и уборку после задания (статус done ставится раньше)."""
+    for _ in range(300):
+        h = requests.get(f"{API}/health").json()
+        if h["running"] is None and h["queue"] == 0:
+            return
+        time.sleep(0.1)
+    raise AssertionError("воркер не освободился")
 
 
 def main():
@@ -182,12 +192,19 @@ def main():
     r = send(put(6, job(6)))
     check(r.status_code == 202 and wait_done(r.json()["job_id"])["status"] == "done", "после неудачи тот же story_id — новое задание")
 
-    print("6. сетка кадров; модели выгружаются только при смене вида задания")
+    print("6. сетка кадров; задание ref2v само убирает свои модели")
     check(ref2v.model_frames(15.0) == 362 and ref2v.model_frames(5.0) == 124, "сетка 17k+5")
     check(ref2v.canvas(720, 1280) == (768, 1344) and ref2v.canvas(1920, 1080) == (1344, 768), "размер генерации")
-    check(fake_comfy.STATE["free"] == 0, "только ref2v подряд — выгрузки не было")
-    wait_done(send(story).json()["job_id"])  # обычное задание: упадёт на пустой картинке, но до этого сменит вид
-    check(fake_comfy.STATE["free"] == 1, "перед обычным заданием после ref2v модели выгружены")
+    idle()
+    free = fake_comfy.STATE["free"]
+    check(free >= 2, f"после ref2v модели выгружены ({free})")
+    wait_done(send({**story, "kind": "x"}).json()["job_id"])  # обычное задание: упадёт на пустой картинке
+    idle()
+    check(fake_comfy.STATE["free"] == free, "обычное задание ничего не выгружает, лишнее поле kind его не меняет")
+    first, second = (send(put(n, job(n, length_s=2.0))).json()["job_id"] for n in (20, 21))
+    check(wait_done(first)["status"] == "done" and wait_done(second)["status"] == "done", "два клипа в очереди готовы")
+    idle()
+    check(fake_comfy.STATE["free"] == free + 2, "между клипами в очереди модели остаются: выгрузка до первого и после второго")
 
     print("7. preset full и поля steps, resolution, cfg")
     st = wait_done(send(put(7, job(7, preset="full", length_s=2.0))).json()["job_id"])
@@ -200,14 +217,97 @@ def main():
     check(st["status"] == "done" and wf["13"]["inputs"]["steps"] == 12 and wf["10"]["inputs"]["width"] == 480
           and wf["14"]["class_type"] == "CFGGuider" and wf["14"]["inputs"]["cfg"] == 2.5
           and wf["17"]["class_type"] == "ConditioningZeroOut", f"поля задания применены: {st['error']}")
-    check(fake_comfy.STATE["free"] == 3, f"смена preset тоже выгружает модели: {fake_comfy.STATE['free']}")
     (config.COMFY_DIR / "models" / "diffusion_models" / ref2v.PRESETS["fast"]["model"]).unlink()
     r = send(put(9, job(9)))
     check(r.status_code == 400 and "fasth3_omniref" in r.json()["error"], "нет файла fast — отказ, на full не переключается")
     r = send(put(10, job(10, preset="full", length_s=2.0)))
     check(r.status_code == 202 and wait_done(r.json()["job_id"])["status"] == "done", "full при этом работает")
 
-    print("8. восстановление после перезапуска")
+    print("8. картинки новых людей (ref_images)")
+    (config.COMFY_DIR / "models" / "diffusion_models" / ref2v.PRESETS["fast"]["model"]).write_bytes(b"x")
+    names = ["3.ref2.jpg", "3.ref1.jpg", "12.ref10.png"]  # порядок задаёт список, а не имена
+    make_source("variants/12/source24.mp4", 2, rate="24")  # движок присылает 24 кадра/с
+    contract = ("subject_definitions:\n<Video 1> is the source video for the target video edit.\n<Audio 1> is the "
+                "synchronized audio track of <Video 1> and is reused in the target video.\n<Subject 1> is the new person "
+                "shown in <Picture 1>: ...\n<Subject 2> is the new person shown in <Picture 2>: ...")
+    for i, name in enumerate(names):
+        subprocess.run(["ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i", f"color=c={['red', 'green', 'blue'][i]}:size=320x480",
+                        "-frames:v", "1", str(STORE / "variants" / "12" / name)], check=True, capture_output=True)
+    for bad in ("ref1.jpg", [f"{i}.jpg" for i in range(7)], ["../ref1.jpg"], ["a/ref1.jpg"], ["ref1.gif"], [1]):
+        r = send(put(11, job(11, ref_images=bad)))
+        check(r.status_code == 400 and "ref_images" in r.json()["error"], f"400: {r.json()['error'][:90]}")
+    n = len(fake_comfy.STATE["uploads"])
+    temp = [config.COMFY_DIR / "input" / f"up_{n + i}.png" for i in range(4)]  # имена, которые вернёт поддельный ComfyUI
+    for f in temp:
+        f.write_bytes(b"x")
+    st = wait_done(send(put(12, job(12, ref_images=names, length_s=2.0, prompt=contract,
+                                    source_key="variants/12/source24.mp4"))).json()["job_id"])
+    check(st["status"] == "done", f"готово: {st['error']}")
+    check((st["result"]["fps"], st["result"]["frames"]) == (24, 48), "источник 24 к/с: те же 24 к/с и 48 кадров")
+    run = fake_comfy.STATE["ref2v"][-1]
+    wf, h3 = run["wf"], run["wf"]["10"]["inputs"]
+    check(run["prompt"] == contract, "промпт без изменений")
+    got = []
+    for i, name in enumerate(names):
+        node = wf[h3[f"ref_images.ref_image_{i}"][0]]
+        filename, body = fake_comfy.STATE["sent"][node["inputs"]["image"]]
+        got.append(node["class_type"] == "LoadImage" and filename.endswith(f"_ref{i + 1}{Path(name).suffix}")
+                   and (STORE / "variants" / "12" / name).read_bytes() in body)
+    check(all(got) and "ref_images.ref_image_3" not in h3, f"<Picture 1..3> — в порядке списка: {names}")
+    check(h3["ref_videos.ref_video_0"] == ["21", 0] and h3["ref_video_audios.ref_video_audio_0"] == ["21", 1]
+          and wf["13"]["inputs"]["steps"] == 8 and h3["ref_image_size"] == "match", "ролик и его звук на месте, preset fast")
+    check(not any(f.exists() for f in temp), "загруженные в ComfyUI файлы удалены")
+    st = wait_done(send(put(13, job(13, ref_images=[], length_s=2.0))).json()["job_id"])
+    wf = fake_comfy.STATE["ref2v"][-1]["wf"]
+    check(st["status"] == "done" and not any(k.startswith("ref_images.") for k in wf["10"]["inputs"])
+          and not any(x["class_type"] == "LoadImage" for x in wf.values()), "пустой список — как без ref_images")
+    runs = len(fake_comfy.STATE["ref2v"])
+    st = wait_done(send(put(14, job(14, ref_images=["gone.jpg"]))).json()["job_id"])
+    check(st["status"] == "failed" and st["error"]["kind"] == "input" and "gone.jpg" in st["error"]["message"]
+          and len(fake_comfy.STATE["ref2v"]) == runs, f"нет файла картинки — без генерации: {st['error']['message'][:70]}")
+    (STORE / "variants" / "12" / "broken.jpg").write_bytes(b"not a picture")
+    st = wait_done(send(put(15, job(15, ref_images=["broken.jpg"]))).json()["job_id"])
+    check(st["status"] == "failed" and st["error"]["kind"] == "input" and len(fake_comfy.STATE["ref2v"]) == runs,
+          "битая картинка — без генерации")
+
+    print("9. звук исходного ролика — на всю длину")
+    long_src = make_source("variants/12/full.mp4", 15)
+    info = ref2v.inspect(long_src)
+    work = TMP / "audio"
+    work.mkdir()
+    gen = make_source("variants/12/gen.mp4", 15.1, w=544, h=960, rate="24")
+    real = media.run
+
+    def many_cores(*args):  # на поде сотни ядер: кодек держит больше кадров, чем на машине разработчика
+        a = list(args)
+        a[-1:-1] = ["-threads", "64"]
+        return real(*a)
+
+    media.run = many_cores
+    try:
+        final = ref2v.assemble(gen, long_src, work / "final.mp4", info)
+        reference = ref2v.make_reference(long_src, work / "reference.mp4", info, (544, 960), 362)
+    finally:
+        media.run = real
+    for path, name in ((final, "итог"), (reference, "копия для модели")):
+        got = ref2v.inspect(path)["audio_seconds"]
+        check(got >= 14.85, f"{name}: звук {got:.2f} с из 15.00")
+    a, b = audio_packets(long_src), audio_packets(final)
+    check(b == a[:len(b)] and len(a) - len(b) <= 1, f"все пакеты звука перенесены ({len(b)} из {len(a)})")
+    short = STORE / "variants" / "12" / "short.mp4"
+    subprocess.run(["ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i", "testsrc=size=720x1280:rate=30:duration=15",
+                    "-f", "lavfi", "-i", "sine=duration=12.64", "-c:v", "libx264", "-preset", "ultrafast",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", str(short)], check=True, capture_output=True)
+    padded = ref2v.assemble(gen, short, work / "padded.mp4", ref2v.inspect(short))
+    got = ref2v.inspect(padded)["audio_seconds"]
+    check(got >= 14.85, f"источник со звуком 12.64 с: дорожка дополнена тишиной до {got:.2f} с")
+    try:
+        ref2v.check_audio(short, info, 15.0)
+        check(False, "проверка не заметила обрезанный звук")
+    except pipeline.JobError as e:
+        check("звук обрезан" in str(e) and e.kind == "infra", f"проверка: {e}")
+
+    print("10. восстановление после перезапуска")
     mgr = app.JobManager(None, None)
     check("variants-12-1" in mgr.by_story and "42" in mgr.by_story, "ключи повтора восстановлены")
     print("\nВСЕ ПРОВЕРКИ ref2v ПРОЙДЕНЫ")

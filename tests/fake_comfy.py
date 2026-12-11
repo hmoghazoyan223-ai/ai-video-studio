@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 OUT = Path(tempfile.mkdtemp(prefix="fakecomfy_"))
-STATE = {"history": {}, "uploads": [], "runs": [], "ref2v": [], "free": 0, "fail_first": int(os.environ.get("FAIL_FIRST", "0"))}
+STATE = {"history": {}, "uploads": [], "sent": {}, "runs": [], "ref2v": [], "free": 0, "fail_first": int(os.environ.get("FAIL_FIRST", "0"))}
 
 
 def make_clip(path: Path, seconds: float, w: int, h: int):
@@ -97,6 +97,8 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/upload/image":
             name = f"up_{len(STATE['uploads'])}.png"
             STATE["uploads"].append(name)
+            sent = re.search(rb'filename="([^"]*)"', body)
+            STATE["sent"][name] = (sent.group(1).decode() if sent else "", body)
             return self._json({"name": name, "subfolder": "", "type": "input"})
         if self.path == "/prompt":
             wf = json.loads(body)["prompt"]

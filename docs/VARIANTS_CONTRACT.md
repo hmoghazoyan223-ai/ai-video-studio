@@ -3,12 +3,38 @@
 Status: written 10 Dec 2026 by the engine side. The studio service lives in another repository and must be built against this file; **it was not changed and no
 real pod has received a `ref2v` job** (NOT VERIFIED). Transport, token, retries and status polling are the same as for story jobs.
 
+## 0. Mode `remake` (the default since 11 Dec 2026): a single-part STORY job
+
+The studio films a remake as it films a story, with part 1 only. Same transport, token, request (section 3, with `job_key` =
+`studio/stories/<id>/job.json`), status and `result.json` as for story jobs. `story_id` = `variants-<run>-<n>` (a string, not a number).
+
+| Key | Who writes | Content |
+|---|---|---|
+| `studio/stories/variants-<run>-<n>/start1.jpg` | engine | the start image |
+| `studio/stories/variants-<run>-<n>/job.json` | engine, last | the job document below |
+| `studio/stories/variants-<run>-<n>/raw.mp4` | **studio** | the result (plain MP4, no text on the picture) |
+| `studio/stories/variants-<run>-<n>/result.json` | **studio** | the last state, as for stories |
+
+```
+{"story_id": "variants-12-3", "language": "Armenian",
+ "part1": {"prompt": "For the target video, ...", "image": "start1.jpg", "frames": 311, "seconds": 13},
+ "lines": [{"part": 1, "speaker": "A", "text": "..."}]}
+```
+
+**What the studio must accept (NOT VERIFIED: the studio service is in another repository and was not changed):** a job.json WITHOUT `part2` and
+without `start2.jpg` (render part 1, write `raw.mp4`, no continuation, no join); `frames` other than 362 (17k + 5, from 56 to 362) with `seconds`
+= the length rounded up; `lines` possibly empty, more than four, from more than two people (`speaker` is "A" for the first speaker and "V" for
+every other one); a start image that is not 9:16 when the source is not vertical; a text `story_id`.
+
+The sections below describe the mode `ref2v` (setting `VARIANTS_MODE=ref2v`; kept, unused by default).
+
 ## 1. Files in R2 (same bucket as story jobs)
 
 | Key | Who writes | Content |
 |---|---|---|
 | `variants/<run>/source.mp4` | engine, once per run | the source video (H.264 + AAC, 2.0 - 15.0 s) |
 | `variants/<run>/<n>.job.json` | engine, before each send | the job document (section 2) |
+| `variants/<run>/<n>.ref<i>.jpg` | engine, before the confirmation | restyle only: the picture of person `i` in clip `n` (section 7) |
 | `variants/<run>/<n>.mp4` | **studio** | the result of clip `n` |
 | `variants/<run>/<n>.result.json` | **studio** | the last state of the job (same shape as the GET reply), written when it ends; read by the engine when the pod does not answer |
 
@@ -37,6 +63,9 @@ real pod has received a `ref2v` job** (NOT VERIFIED). Transport, token, retries 
 | `result_key` | R2 key | where the finished clip must be written (MP4 with the original audio) |
 
 The studio must not add subtitles, labels or any text to the picture.
+
+The engine then writes the same AI label as on story videos (an XMP metadata box, no re-encode) and keeps its labelled copy at `variants/<run>/<n>.labeled.mp4`; that
+copy is what the owner watches and downloads. For this the result must be a plain MP4 (ISO base media, not a QuickTime `qt` brand) without an XMP box of its own.
 
 ## 3. Sending: POST `https://<podId>-8000.proxy.runpod.net/jobs`
 
@@ -91,3 +120,31 @@ The same as for story jobs: `{"ready": true, "queue": 0, "running": null}`. With
 ## 6. Stop
 
 There is no cancel call (as for story jobs). «Остановить» stops sending; jobs already on a pod run to the end.
+
+## 7. Mode `restyle` (11 Dec 2026): the `ref2v` job with reference pictures
+
+Everything in sections 1-6 holds. The differences: `job.json` has one more field, `ref_images`; each clip has its OWN `prompt`; the
+engine sends the source video at 24 fps.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ref_images` | list of 1 to 6 file names | pictures of the new people, in the folder of `source_key` (`variants/<run>/`). Their ORDER is the numbering of the prompt: the first is `<Picture 1>` (`ref_image_0` of the H3 node), the second `<Picture 2>`, and so on. |
+
+The names are `<n>.ref<i>.jpg` (clip number, person number), because every clip of a run has other people. The pod loads them as the H3
+node's reference images beside `<Video 1>` and `<Audio 1>`. A job without `ref_images` is the plain `ref2v` job.
+
+```json
+{
+  "kind": "ref2v",
+  "story_id": "variants-12-3",
+  "source_key": "variants/12/source.mp4",
+  "prompt": "subject_definitions:\n<Video 1> is the source video for the target video edit.\n<Audio 1> is the synchronized audio track of <Video 1> and is reused in the target video.\n<Subject 1> is the new person shown in <Picture 1>: a woman aged about 40 with an oval face, ...\n<Subject 2> is the new person shown in <Picture 2>: a man aged about 55 with ...\n\nsummary:\n[video editing + reference generation + audio reuse] The target video is an edited version of <Video 1>. ...\n\nretention_analysis:\n<Video 1> (source video editing): fully_preserved - ...\n<Audio 1>: fully_copy - ...\n\ndetailed_description:\n...\n\noverall_soundscape:\nReuse <Audio 1> unchanged: ...\n\nnon_diegetic_music:\nAs present in <Audio 1>, reused unchanged.",
+  "ref_images": ["3.ref1.jpg", "3.ref2.jpg"],
+  "seed": 1934402117,
+  "length_s": 12.4,
+  "result_key": "variants/12/3.mp4"
+}
+```
+
+**The studio must (NOT VERIFIED: the studio service is in another repository and was not changed):** read `ref_images` from the folder of
+`source_key`, pass them to H3 in that order, and keep the source's audio track connected to the reference video.
