@@ -205,6 +205,49 @@ def main():
     check((folder / "raw.mp4").exists() and res_file["status"] == "done" and res_file["result"]["duration"] == st["result"]["duration"]
           and len(res_file["result"]["words"]) > 0, "result.json в папке: статус, длительность, слова")
 
+    print("4г. ролик из одной части (без part2 и start2.jpg), как «Варианты видео»")
+
+    def single(n, frames, seconds, picture, texts):
+        sid = f"variants-12-{n}"
+        folder = TMP / "out" / "studio" / "stories" / sid
+        folder.mkdir(parents=True)
+        (folder / "start1.jpg").write_bytes(base64.b64decode(png_b64(*picture)))
+        doc = {"story_id": sid, "language": "Armenian",
+               "part1": {"prompt": prompt(texts), "image": "start1.jpg", "frames": frames, "seconds": seconds},
+               "lines": [{"part": 1, "speaker": "A" if i == 0 else "V", "text": t} for i, t in enumerate(texts)]}
+        (folder / "job.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        before = len(fake_comfy.STATE["runs"])
+        r = requests.post(f"{API}/jobs", headers=AUTH, json={"story_id": sid, "job_key": f"studio/stories/{sid}/job.json"})
+        check(r.status_code == 202, f"{sid} принято: {r.json()}")
+        st, stages = wait_done(r.json()["job_id"])
+        check(st["status"] == "done", f"готово: {st.get('error')}")
+        time.sleep(0.5)
+        res, runs = st["result"], fake_comfy.STATE["runs"][before:]
+        info = media.probe(folder / "raw.mp4")
+        check(len(runs) == 1 and "part2" not in res and "part2" not in stages, f"одна генерация, без части 2: {stages}")
+        check(res["key"] == f"studio/stories/{sid}/raw.mp4" and json.loads((folder / "result.json").read_text(encoding="utf-8"))["status"] == "done",
+              "raw.mp4 и result.json в папке истории")
+        check(abs(info["video_duration"] - frames / 24) <= 0.05 and info["has_audio"], f"{info['video_duration']} с = {frames} кадров")
+        return res, runs[0]
+
+    res, run = single(1, 311, 13, (1024, 1536), P1 + ["Пятая реплика.", "Шестая реплика."])
+    check((res["width"], res["height"]) == (720, 1280) and run["size"] == (768, 1376), f"вертикальная картинка — 9:16: {run['size']}")
+    check(res["speech_match"] == 1.0 and res["words"], "шесть реплик проверены по речи")
+    res, run = single(2, 56, 3, (1280, 720), [])
+    check((res["width"], res["height"]) == (1280, 720) and run["size"] == (1376, 768), f"горизонтальная — пропорции сохранены: {run['size']}")
+    check(res["speech_match"] == 1.0, "без реплик")
+
+    base = {"story_id": "variants-12-9", "part1": {"prompt": prompt(P1), "image_b64": png_b64(), "frames": 300, "seconds": 13}, "lines": []}
+    r = requests.post(f"{API}/jobs", headers=AUTH, json=base)
+    check(r.status_code == 400 and "frames" in r.json()["error"], f"длина не по сетке — 400: {r.json()['error']}")
+    two = job("st_no_part2")
+    del two["part2"]
+    r = requests.post(f"{API}/jobs", headers=AUTH, json=two)
+    check(r.status_code == 400, f"реплики части 2 без part2 — 400: {r.json()['error']}")
+    two = job("st_bad_part2")
+    two["part2"] = None
+    check(requests.post(f"{API}/jobs", headers=AUTH, json=two).status_code == 400, "part2: null — 400, как раньше")
+
     print("5. задания на томе переживают перезапуск воркера")
     mgr2 = app.JobManager(None, None)
     check(job_id in mgr2.jobs and mgr2.jobs[job_id]["status"] == "done", "задание восстановлено из файла")
@@ -221,6 +264,10 @@ def main():
           and f["105:104"]["inputs"]["prompt"] == "P", "длительность 15 с, мегапиксели 1.06, промпт подставлены")
 
     print("6. нормализация речи: ударения, ё, регистр, пунктуация")
+    shipped = workflows.unwrap(json.loads((ROOT / "workflows/fasth3.json").read_text(encoding="utf-8")))
+    m = workflows.detect(shipped)
+    f = workflows.fill(shipped, m, prompt="P", image="x.png", frames=311, seconds=311 / 24, seed=7, size=(1376, 768))
+    check(f[m["frames"][0]]["inputs"][m["frames"][1]] == 311, "fasth3 из образа получает 311 кадров")
     check(checks.speech_match("Вы правда меня не узнаёте?", [{"w": "вы"}, {"w": "пра́вда"}, {"w": "меня"}, {"w": "не"}, {"w": "узнаете"}]) == 1.0,
           "ударения и ё не мешают сравнению")
     print("\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")

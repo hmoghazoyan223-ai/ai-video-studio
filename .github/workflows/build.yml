@@ -8,6 +8,9 @@ on:
       comfyui_ref:
         description: "ComfyUI: коммит или тег"
         default: "9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac"
+      mirror_tag:
+        description: "Тег готового образа в GHCR: только скопировать в Docker Hub, без сборки"
+        default: ""
 
 permissions:
   contents: read
@@ -15,6 +18,7 @@ permissions:
 
 jobs:
   test:
+    if: ${{ !inputs.mirror_tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -49,6 +53,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Image name
         id: img
         run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
@@ -58,7 +66,39 @@ jobs:
           push: true
           build-args: |
             COMFYUI_REF=${{ inputs.comfyui_ref || '9e7bef501473f86a55fa6a2a6b8eb651e0f1ceac' }}
+          # без :latest: поды на прежнем теге не меняются, новый образ включают по хешу коммита
           tags: |
             ${{ steps.img.outputs.name }}:${{ github.sha }}
-      # тег :latest не перезаписывается: на новый образ под переводят вручную (docs/REF2V.md)
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/ai-video-studio:${{ github.sha }}
       - run: echo "Образ готов — ${{ steps.img.outputs.name }}:${{ github.sha }}"
+
+  # готовый образ из GHCR копируется в Docker Hub как есть: тот же дайджест, без сборки
+  mirror:
+    if: ${{ inputs.mirror_tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Copy image
+        env:
+          TAG: ${{ inputs.mirror_tag }}
+          HUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          if [ "$TAG" = "latest" ]; then echo "тег latest не копируется"; exit 1; fi
+          src="ghcr.io/${GITHUB_REPOSITORY,,}:$TAG"
+          dst="docker.io/$HUB_USER/ai-video-studio:$TAG"
+          docker buildx imagetools create --tag "$dst" "$src"
+          a=$(docker buildx imagetools inspect "$src" --format '{{.Manifest.Digest}}')
+          b=$(docker buildx imagetools inspect "$dst" --format '{{.Manifest.Digest}}')
+          echo "GHCR       $a"
+          echo "Docker Hub $b"
+          [ "$a" = "$b" ]
