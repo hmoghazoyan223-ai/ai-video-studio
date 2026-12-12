@@ -148,3 +148,42 @@ node's reference images beside `<Video 1>` and `<Audio 1>`. A job without `ref_i
 
 **The studio must (NOT VERIFIED: the studio service is in another repository and was not changed):** read `ref_images` from the folder of
 `source_key`, pass them to H3 in that order, and keep the source's audio track connected to the reference video.
+
+## 8. A new story from references: the `ref2v` job without `source_key` (studio worker `2026-12-13.1` or newer)
+
+Sections 1-6 hold (transport, `job_key` = `<folder>/<n>.job.json`, status, `result.json`). A job document WITHOUT `source_key` renders a new
+clip from reference pictures and voices only: no `<Video 1>`, no source audio; the clip keeps the audio the model generated. Reference files
+lie in the folder of `job_key`. Older workers reject such a job with 400 (`нет source_key`). With `source_key`, a job is unchanged, and the
+fields below are rejected with 400.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `length_s` / `frames` | number ≤ 15 / integer 17k+5, 56 .. 362 | at least one; `frames` at 24 fps; with both, `length_s` trims the result |
+| `seed` | integer 1 .. 2147483647, optional | seed of the first take; random when absent; every later take gets a new random seed |
+| `ref_images` | up to 6 file names (jpg, jpeg, png, webp) | `<Picture 1..N>` in list order |
+| `ref_audios` | up to 3 file names (wav, mp3, m4a) | voice / audio references, `<Audio 1..N>` in list order (H3 node inputs `ref_audios.ref_audio_N`) |
+| `lines` | list of `{speaker, text}`, optional | the spoken text; turns on the Whisper speech check |
+| `language` | string, optional | language of `lines`, as in story jobs (default `Russian`) |
+| `speech_min` | number 0 .. 1, only with `lines` | pass threshold; default the pod's `SPEECH_MATCH_MIN` (0.85) |
+| `attempts` | integer 1 .. 3, default 1 | takes; the pod stops at the first take that passes |
+| `preset`, `steps`, `resolution`, `cfg` | optional | as for every `ref2v` job (`full` works) |
+
+The result is 720×1280, 24 fps. The best take is written to `result_key` (highest speech score, ties to the earlier take), even when none
+passed: the job is then `done` with `result.passed = false`. `result` adds `passed`, `attempt`, `speech_match`, `speech_min` and
+`attempts` (one entry per take: `attempt`, `seed`, `seconds`, `speech_match`, `heard`, `passed`, `error` when the take failed to render).
+Several takes multiply the GPU time; `STUDIO_RUNNING_MAX_MIN` (90) still applies to the whole job.
+
+```json
+{
+  "kind": "ref2v",
+  "story_id": "variants-40-1",
+  "prompt": "subject_definitions:\n<Subject 1> is the woman shown in <Picture 1>; her voice timbre is <Audio 1> (S1).\n...",
+  "ref_images": ["1.ref1.jpg"],
+  "ref_audios": ["1.voice1.wav"],
+  "lines": [{"speaker": "A", "text": "..."}],
+  "language": "Armenian",
+  "frames": 311,
+  "attempts": 3,
+  "result_key": "variants/40/1.mp4"
+}
+```

@@ -307,10 +307,159 @@ def main():
     except pipeline.JobError as e:
         check("звук обрезан" in str(e) and e.kind == "infra", f"проверка: {e}")
 
+    refs_story()
+
     print("10. восстановление после перезапуска")
     mgr = app.JobManager(None, None)
     check("variants-12-1" in mgr.by_story and "42" in mgr.by_story, "ключи повтора восстановлены")
     print("\nВСЕ ПРОВЕРКИ ref2v ПРОЙДЕНЫ")
+
+LINES = [{"speaker": "A", "text": "Раз два три четыре пять,"}, {"speaker": "V", "text": "шесть семь восемь девять десять."}]
+HEARD = "раз два три четыре пять шесть семь восемь девять десять".split()
+
+
+def refs_job(n, **over):
+    """Задание без source_key: новый ролик по картинкам и голосам."""
+    doc = {"kind": "ref2v", "story_id": f"variants-12-{n}", "prompt": "subject_definitions:\n<Subject 1> from <Picture 1>, "
+           "voice <Audio 1>.", "length_s": 2.0, "result_key": f"variants/12/{n}.mp4", **over}
+    return {k: v for k, v in doc.items() if v is not None}
+
+
+def refs_story():
+    print("11. новый ролик без source_key: голоса, проверка речи, дубли")
+    folder = STORE / "variants" / "12"
+    for name, args in (("v1.wav", []), ("v2.mp3", ["-c:a", "libmp3lame"]), ("v3.m4a", ["-c:a", "aac"])):
+        subprocess.run(["ffmpeg", "-hide_banner", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=3", *args,
+                        str(folder / name)], check=True, capture_output=True)
+    (folder / "noaudio.wav").write_bytes((folder / "3.ref1.jpg").read_bytes())
+
+    # Whisper подменён: каждый вызов «слышит» первые k слов из lines, k — по списку
+    heard_k, languages = [], []
+
+    def fake_transcribe(path, language):
+        languages.append(language)
+        k = heard_k.pop(0)
+        return [{"w": w, "start": i * 0.1, "end": i * 0.1 + 0.05} for i, w in enumerate(HEARD[:k])]
+
+    ref2v.checks.transcribe = fake_transcribe
+    # что лежит в папке задания в момент загрузки итога: дубли не должны пропадать раньше
+    seen = {}
+    real_upload = ref2v.storage.upload
+
+    def watch_upload(path, key):
+        seen[key] = sorted(p.name for p in Path(path).parent.glob("take*.mp4") if "_" not in p.stem)
+        return real_upload(path, key)
+
+    ref2v.storage.upload = watch_upload
+
+    for over, word in (({"length_s": None}, "length_s"), ({"length_s": None, "frames": 100}, "frames"),
+                       ({"frames": 380}, "frames"), ({"attempts": 4}, "attempts"), ({"attempts": 0}, "attempts"),
+                       ({"attempts": 2.0}, "attempts"), ({"lines": [{"text": ""}]}, "lines"), ({"lines": "x"}, "lines"),
+                       ({"speech_min": 0.9}, "speech_min"), ({"lines": LINES, "speech_min": 1.5}, "speech_min"),
+                       ({"ref_audios": ["v1.wav"] * 4}, "ref_audios"), ({"ref_audios": ["v.ogg"]}, "ref_audios"),
+                       ({"ref_audios": ["a/v1.wav"]}, "ref_audios"), ({"seed": "1"}, "seed"),
+                       ({"result_key": "x.mov"}, "result_key"), ({"preset": "turbo"}, "preset")):
+        r = send(put(30, refs_job(30, **over)))
+        check(r.status_code == 400 and word in r.json()["error"], f"400: {r.json()['error'][:90]}")
+    for extra in ({"attempts": 2}, {"lines": LINES}, {"ref_audios": ["v1.wav"]}, {"frames": 124}):
+        r = send(put(30, job(30, **extra)))
+        check(r.status_code == 400 and "без source_key" in r.json()["error"],
+              f"с source_key новые поля — 400, а не молчаливый пропуск: {r.json()['error'][:70]}")
+
+    # a) без lines: картинка + два голоса, frames, seed не задан
+    n = len(fake_comfy.STATE["uploads"])
+    temp = [config.COMFY_DIR / "input" / f"up_{n + i}.png" for i in range(3)]
+    for f in temp:
+        f.write_bytes(b"x")
+    runs = len(fake_comfy.STATE["ref2v"])
+    st = wait_done(send(put(31, refs_job(31, length_s=None, frames=124, ref_images=["3.ref1.jpg"],
+                                         ref_audios=["v2.mp3", "v1.wav"]))).json()["job_id"])
+    check(st["status"] == "done", f"готово: {st['error']}")
+    res, run = st["result"], fake_comfy.STATE["ref2v"][-1]
+    wf, h3 = run["wf"], run["wf"]["10"]["inputs"]
+    check(len(fake_comfy.STATE["ref2v"]) == runs + 1, "без lines — один дубль")
+    check("20" not in wf and "21" not in wf and not any(k.startswith(("ref_videos.", "ref_video_audios.")) for k in h3),
+          "нет <Video 1> и звука источника")
+    check(wf["32"] == {"class_type": "VAEDecodeAudio", "_meta": {"title": "VAE Decode Audio"},
+                       "inputs": {"samples": ["15", 0], "vae": ["4", 0]}} and wf["30"]["inputs"]["audio"] == ["32", 0],
+          "звук модели: сэмплер → VAEDecodeAudio → CreateVideo")
+    got = []
+    for i, name in enumerate(["v2.mp3", "v1.wav"]):
+        node = wf[h3[f"ref_audios.ref_audio_{i}"][0]]
+        filename, body = fake_comfy.STATE["sent"][node["inputs"]["audio"]]
+        got.append(node["class_type"] == "LoadAudio" and filename.endswith(f"_audio{i + 1}{Path(name).suffix}")
+                   and (folder / name).read_bytes() in body)
+    check(all(got) and "ref_audios.ref_audio_2" not in h3, "<Audio 1..2> — LoadAudio в порядке ref_audios")
+    check(wf[h3["ref_images.ref_image_0"][0]]["class_type"] == "LoadImage", "<Picture 1> на месте")
+    check((h3["width"], h3["height"], h3["length"]) == (544, 960, 124) and wf["13"]["inputs"]["steps"] == 8,
+          f"fast: 544x960, 124 кадра: {h3['width']}x{h3['height']}, {h3['length']}")
+    info = ref2v.inspect(STORE / res["key"])
+    check((res["width"], res["height"], res["fps"], res["frames"]) == (720, 1280, 24, 124) and info["audio"]
+          and info["audio_seconds"] >= 124 / 24 - 0.15, f"итог 720x1280, 24 к/с, 124 кадра, звук модели {info['audio_seconds']:.2f} с")
+    check(res["passed"] is True and res["speech_match"] is None and res["attempt"] == 1 and res["speech_min"] is None
+          and len(res["attempts"]) == 1 and res["attempts"][0]["seed"] == res["seed"] == run["seed"]
+          and 1 <= res["seed"] <= 2147483647, f"seed без задания — случайный: {res['seed']}")
+    check(not any(f.exists() for f in temp) and not languages, "файлы в ComfyUI удалены, Whisper не вызывался")
+    check(result_json(31) == st, "result.json — то же, что ответ GET")
+
+    # b) lines: первый дубль не прошёл, второй прошёл — третьего нет
+    runs = len(fake_comfy.STATE["ref2v"])
+    heard_k[:] = [5, 9]
+    st = wait_done(send(put(32, refs_job(32, lines=LINES, attempts=3, seed=77, language="Armenian",
+                                         ref_audios=["v3.m4a"]))).json()["job_id"])
+    res = st["result"]
+    seeds = [r["seed"] for r in fake_comfy.STATE["ref2v"][runs:]]
+    check(st["status"] == "done" and len(seeds) == 2 and seeds[0] == 77 and seeds[1] != 77,
+          f"стоп на первом прошедшем дубле; seed 77, потом новый: {seeds}")
+    check(res["passed"] is True and res["attempt"] == 2 and res["speech_match"] == 0.9 and res["seed"] == seeds[1]
+          and res["speech_min"] == config.SPEECH_MATCH_MIN, f"итог — дубль 2, порог SPEECH_MATCH_MIN {res['speech_min']}")
+    a = res["attempts"]
+    check([(t["attempt"], t["seed"], t["speech_match"], t["passed"]) for t in a] == [(1, 77, 0.5, False), (2, seeds[1], 0.9, True)]
+          and a[0]["heard"] == " ".join(HEARD[:5]) and all(isinstance(t["seconds"], int) for t in a),
+          "по каждому дублю: seed, секунды, совпадение, услышанный текст")
+    check(languages[-2:] == ["Armenian", "Armenian"] and seen["variants/12/32.mp4"] == ["take1.mp4", "take2.mp4"],
+          f"язык из задания; при загрузке на месте оба дубля: {seen['variants/12/32.mp4']}")
+
+    # c) ни один не прошёл: загружается лучший (при равенстве — первый), passed false, задание done
+    runs = len(fake_comfy.STATE["ref2v"])
+    heard_k[:] = [6, 8, 8]
+    st = wait_done(send(put(33, refs_job(33, lines=LINES, attempts=3, speech_min=0.9))).json()["job_id"])
+    res = st["result"]
+    seeds = [r["seed"] for r in fake_comfy.STATE["ref2v"][runs:]]
+    check(st["status"] == "done" and st["error"] is None and len(seeds) == 3 and len(set(seeds)) == 3,
+          f"три дубля, три разных seed: {seeds}")
+    check(res["passed"] is False and res["attempt"] == 2 and res["speech_match"] == 0.8 and res["seed"] == seeds[1]
+          and res["speech_min"] == 0.9 and [t["speech_match"] for t in res["attempts"]] == [0.6, 0.8, 0.8],
+          "лучший дубль — 2 (0.8, раньше третьего), passed false, порог из speech_min")
+    check(seen["variants/12/33.mp4"] == ["take1.mp4", "take2.mp4", "take3.mp4"] and (STORE / res["key"]).exists()
+          and not (config.WORK_DIR / st["job_id"]).exists(), "все дубли целы до загрузки, после — удалены")
+
+    # d) preset full
+    heard_k[:] = [10]
+    st = wait_done(send(put(34, refs_job(34, preset="full", lines=LINES))).json()["job_id"])
+    wf = fake_comfy.STATE["ref2v"][-1]["wf"]
+    check(st["status"] == "done" and wf["1"]["inputs"]["unet_name"] == ref2v.PRESETS["full"]["model"]
+          and wf["13"]["inputs"]["steps"] == 20 and wf["12"]["inputs"]["sampler_name"] == "res_multistep"
+          and (wf["10"]["inputs"]["width"], wf["10"]["inputs"]["height"], wf["10"]["inputs"]["length"]) == (768, 1344, 56)
+          and wf["30"]["inputs"]["audio"] == ["32", 0] and "20" not in wf, "full: ref2va, 20 шагов, 768x1344, звук модели")
+    check((st["result"]["frames"], st["result"]["passed"], st["result"]["speech_match"]) == (48, True, 1.0),
+          "length_s 2.0: 56 кадров генерации, в итоге 48")
+
+    # e) плохой голос — без генерации
+    runs = len(fake_comfy.STATE["ref2v"])
+    for name in ("gone.wav", "noaudio.wav"):
+        st = wait_done(send(put(35, refs_job(35, ref_audios=[name]))).json()["job_id"])
+        check(st["status"] == "failed" and st["error"]["kind"] == "input" and name in st["error"]["message"]
+              and len(fake_comfy.STATE["ref2v"]) == runs, f"{name}: {st['error']['message'][:70]}")
+
+    # f) задание с source_key — как раньше: один прогон, звук источника, прежний набор полей результата
+    st = wait_done(send(put(36, job(36, length_s=2.0))).json()["job_id"])
+    wf = fake_comfy.STATE["ref2v"][-1]["wf"]
+    check(st["status"] == "done" and set(st["result"]) == {"video_url", "url_expires", "key", "bucket", "duration", "width",
+          "height", "fps", "frames", "seed", "seconds_total"} and "32" not in wf and "audio" not in wf["30"]["inputs"]
+          and wf["10"]["inputs"]["ref_video_audios.ref_video_audio_0"] == ["21", 1], "задание с source_key не изменилось")
+    ref2v.storage.upload = real_upload
+
 
 if __name__ == "__main__":
     main()

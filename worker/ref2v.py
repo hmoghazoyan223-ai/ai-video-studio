@@ -3,11 +3,14 @@
 Формат задания и ответов — docs/VARIANTS_CONTRACT.md, остальное — docs/REF2V.md. Промпт берётся из задания как есть: воркер сам
 не пишет и не дополняет ни слова. Необязательные ref_images — картинки новых людей: <Picture 1..N> в порядке списка.
 Звук — из исходного ролика. Кадр, частота кадров и длина — как у исходного.
+Задание без source_key — новый ролик только по референсам (ref_images, ref_audios) со сгенерированным звуком,
+с проверкой речи по lines и несколькими дублями (attempts): см. process_refs.
 Путь обычных заданий (pipeline.py) этот модуль не затрагивает.
 """
 import json
 import logging
 import math
+import random
 import shutil
 import subprocess
 import time
@@ -16,7 +19,7 @@ from pathlib import Path
 
 import requests
 
-from . import config, media, storage, workflows
+from . import checks, config, media, storage, workflows
 from .comfy import ComfyClient, ComfyError
 from .pipeline import JobError
 
@@ -32,10 +35,21 @@ AUDIO_SLACK = 0.15           # звуковая дорожка может быт
 # узлы workflows/ref2v.json, в которые подставляются значения
 NODE_H3, NODE_NOISE, NODE_VIDEO, NODE_SAVE = "10", "11", "20", "31"
 NODE_SCHEDULER, NODE_GUIDER, NODE_ZERO = "13", "14", "17"
+NODE_COMPONENTS, NODE_SAMPLER, NODE_AUDIO_VAE, NODE_CREATE = "21", "15", "4", "30"
+NODE_AUDIO_DECODE = "32"     # только без исходного ролика: звук, который сгенерировала модель
 NODE_REF_IMAGE = 50          # LoadImage картинок: 50, 51, …
+NODE_REF_AUDIO = 60          # LoadAudio голосов: 60, 61, 62
 
 MAX_REF_IMAGES = 6
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
+# Задание без source_key (новый ролик по референсам). Узел H3 принимает до 3 отдельных звуков: ref_audios.ref_audio_N.
+MAX_REF_AUDIOS = 3
+AUDIO_EXT = (".wav", ".mp3", ".m4a")
+FRAMES_GRID = range(56, MAX_FRAMES + 1, 17)   # frames задания — как у ролика из одной части: 17k+5, 56 .. 362
+MAX_TAKES = 3
+OUT_SIZE = (720, 1280)       # кадр итога без исходного ролика — как у обычных роликов (9:16)
+# поля только для заданий без source_key; задание с source_key с ними получает 400, а не молчаливый пропуск
+REFS_ONLY = ("ref_audios", "lines", "attempts", "speech_min", "frames", "language")
 
 # Наборы настроек. fast — официальный шаблон FastH3 OmniRef, full — базовая модель ref2va.
 # resolution — короткая сторона кадра генерации; итоговый ролик всё равно в кадре исходного.
@@ -75,6 +89,15 @@ class _Client(ComfyClient):
                               data={"overwrite": "true"}, timeout=120)
         if not r.ok:
             raise ComfyError(f"ComfyUI не принял исходный ролик: {r.status_code}")
+        return r.json()["name"]
+
+    def upload_audio(self, path: Path) -> str:
+        """Кладёт звук-референс в input ComfyUI, откуда его читает LoadAudio."""
+        with open(path, "rb") as f:
+            r = requests.post(f"{self.url}/upload/image", files={"image": (path.name, f, "application/octet-stream")},
+                              data={"overwrite": "true"}, timeout=120)
+        if not r.ok:
+            raise ComfyError(f"ComfyUI не принял звук {path.name}: {r.status_code}")
         return r.json()["name"]
 
 
@@ -139,6 +162,11 @@ def validate(job: dict) -> dict:
         raise JobError("нет story_id")
     if not str(job.get("job_key", "")).endswith(".job.json"):
         raise JobError("ref2v: задание передаётся через job_key, который кончается на .job.json")
+    if job.get("source_key") is None:  # нет поля — новый ролик по референсам; пустая строка — ошибка, как раньше
+        return _validate_refs(job)
+    extra = [f for f in REFS_ONLY if job.get(f) is not None]
+    if extra:
+        raise JobError(f"ref2v: {', '.join(extra)} — только для задания без source_key")
     for field in ("source_key", "result_key"):
         key = job.get(field)
         if not isinstance(key, str) or not key.strip():
@@ -157,21 +185,99 @@ def validate(job: dict) -> dict:
     length = job.get("length_s")
     if type(length) not in (int, float) or not 0 < length <= MAX_SECONDS:
         raise JobError(f"ref2v: length_s — число секунд, не больше {MAX_SECONDS:.0f}")
-    images = job.get("ref_images")
-    if images is not None:
-        if not isinstance(images, list) or len(images) > MAX_REF_IMAGES:
-            raise JobError(f"ref2v: ref_images — список имён файлов, не больше {MAX_REF_IMAGES}")
-        for name in images:  # файлы лежат рядом с исходным роликом: только имя, без папок
-            if not isinstance(name, str) or "/" in name or "\\" in name or not name.lower().endswith(IMAGE_EXT):
-                raise JobError(f"ref2v: ref_images — имена файлов рядом с source_key ({', '.join(IMAGE_EXT)}), получено {name!r}")
+    _check_names(job, "ref_images", MAX_REF_IMAGES, IMAGE_EXT, "рядом с source_key")
     settings(job)
     return job
 
 
+def _check_names(job: dict, field: str, limit: int, ext: tuple, where: str) -> None:
+    names = job.get(field)
+    if names is None:
+        return
+    if not isinstance(names, list) or len(names) > limit:
+        raise JobError(f"ref2v: {field} — список имён файлов, не больше {limit}")
+    for name in names:  # файлы лежат в папке задания: только имя, без папок
+        if not isinstance(name, str) or "/" in name or "\\" in name or not name.lower().endswith(ext):
+            raise JobError(f"ref2v: {field} — имена файлов {where} ({', '.join(ext)}), получено {name!r}")
+
+
+def _number(job: dict, field: str, lo, hi, integer=False) -> None:
+    v = job.get(field)
+    if v is None:
+        return
+    ok = type(v) is int if integer else type(v) in (int, float)
+    if not ok or not lo <= v <= hi:
+        raise JobError(f"ref2v: {field} — целое число {lo} .. {hi}" if integer else f"ref2v: {field} — число {lo:g} .. {hi:g}")
+
+
+def _validate_refs(job: dict) -> dict:
+    """Задание без source_key: новый ролик по картинкам и голосам, звук — сгенерированный моделью."""
+    key = job.get("result_key")
+    if not isinstance(key, str) or not key.strip():
+        raise JobError("ref2v: нет result_key")
+    if key.startswith("/") or "\\" in key or ".." in key.split("/"):
+        raise JobError("ref2v: result_key — ключ в хранилище без «..», обратных слэшей и ведущего «/»")
+    if not key.endswith(".mp4"):
+        raise JobError("ref2v: result_key должен заканчиваться на .mp4")
+    if not isinstance(job.get("prompt"), str) or not job["prompt"].strip():
+        raise JobError("ref2v: нет prompt")
+    _number(job, "seed", 1, 2147483647, integer=True)
+    length, frames = job.get("length_s"), job.get("frames")
+    if length is None and frames is None:
+        raise JobError("ref2v: без source_key нужен length_s или frames")
+    if length is not None and (type(length) not in (int, float) or not 0 < length <= MAX_SECONDS):
+        raise JobError(f"ref2v: length_s — число секунд, не больше {MAX_SECONDS:.0f}")
+    if frames is not None and (type(frames) is not int or frames not in FRAMES_GRID):
+        raise JobError(f"ref2v: frames — 17k+5, от {FRAMES_GRID.start} до {MAX_FRAMES}")
+    _number(job, "attempts", 1, MAX_TAKES, integer=True)
+    lines = job.get("lines")
+    if lines is not None:
+        if not isinstance(lines, list) or not all(isinstance(ln, dict) and isinstance(ln.get("text"), str)
+                                                  and ln["text"].strip() for ln in lines):
+            raise JobError("ref2v: lines — список {speaker, text}")
+    if job.get("speech_min") is not None:
+        if not lines:
+            raise JobError("ref2v: speech_min без lines — проверять нечего")
+        if type(job["speech_min"]) not in (int, float) or not 0 < job["speech_min"] <= 1:
+            raise JobError("ref2v: speech_min — доля от 0 до 1")
+    if job.get("language") is not None and (not isinstance(job["language"], str) or not job["language"].strip()):
+        raise JobError("ref2v: language — название языка, как в обычных заданиях")
+    _check_names(job, "ref_images", MAX_REF_IMAGES, IMAGE_EXT, "в папке задания")
+    _check_names(job, "ref_audios", MAX_REF_AUDIOS, AUDIO_EXT, "в папке задания")
+    settings(job)
+    return job
+
+
+def _folder(job: dict) -> str:
+    """Папка файлов задания: у исходного ролика, а без него — у <n>.job.json."""
+    folder, slash, _ = (job.get("source_key") or job["job_key"]).rpartition("/")
+    return folder + slash
+
+
 def image_keys(job: dict) -> list:
     """Ключи картинок ref_images в хранилище, в порядке <Picture 1..N>."""
-    folder, slash, _ = job["source_key"].rpartition("/")
-    return [folder + slash + name for name in job.get("ref_images") or []]
+    return [_folder(job) + name for name in job.get("ref_images") or []]
+
+
+def audio_keys(job: dict) -> list:
+    """Ключи голосов ref_audios в хранилище, в порядке <Audio 1..N>."""
+    return [_folder(job) + name for name in job.get("ref_audios") or []]
+
+
+def fetch_audios(job: dict, work: Path) -> list:
+    """Скачивает голоса и проверяет, что в каждом есть читаемая звуковая дорожка, — до генерации."""
+    paths = []
+    for i, key in enumerate(audio_keys(job), 1):
+        try:
+            path = storage.download(key, work / f"{job['job_id']}_audio{i}{Path(key).suffix.lower()}")
+            streams = _ffprobe(path, "-show_streams").get("streams", [])
+            if not any(s.get("codec_type") == "audio" for s in streams):
+                raise media.MediaError("нет звуковой дорожки")
+            media.run("-v", "error", "-xerror", "-i", path, "-vn", "-f", "null", "-")
+        except (storage.StorageError, media.MediaError, ValueError) as e:
+            raise JobError(f"ref2v: звук {i} ({key}): {e}")
+        paths.append(path)
+    return paths
 
 
 def fetch_images(job: dict, work: Path) -> list:
@@ -310,20 +416,34 @@ def assemble(generated: Path, source: Path, dst: Path, info: dict) -> Path:
     return dst
 
 
-def fill(wf: dict, *, prompt: str, video: str, size: tuple, frames: int, seed: int, audio: bool,
-         steps: int, cfg: float, images: tuple = ()) -> dict:
+def fill(wf: dict, *, prompt: str, video, size: tuple, frames: int, seed: int, audio: bool,
+         steps: int, cfg: float, images: tuple = (), audios: tuple = ()) -> dict:
+    """video=None — без исходного ролика: нет <Video 1> и его звука, в итог идёт звук, который сгенерировала модель."""
     out = json.loads(json.dumps(wf))
     try:
         h3 = out[NODE_H3]["inputs"]
         h3.update(prompt=prompt, width=size[0], height=size[1], length=frames)
         if not audio:
             h3.pop("ref_video_audios.ref_video_audio_0", None)
+        if video is None:
+            h3.pop("ref_videos.ref_video_0", None)
+            del out[NODE_VIDEO], out[NODE_COMPONENTS]
+            # как в воркфлоу обычных заданий: звук из общего латента сэмплера → VAEDecodeAudio → CreateVideo
+            out[NODE_AUDIO_DECODE] = {"class_type": "VAEDecodeAudio", "_meta": {"title": "VAE Decode Audio"},
+                                      "inputs": {"samples": [NODE_SAMPLER, 0], "vae": [NODE_AUDIO_VAE, 0]}}
+            out[NODE_CREATE]["inputs"]["audio"] = [NODE_AUDIO_DECODE, 0]
         for i, name in enumerate(images):  # как в шаблоне «Video Restyling»: ref_image_0 — это <Picture 1>
             node = str(NODE_REF_IMAGE + i)
             out[node] = {"class_type": "LoadImage", "inputs": {"image": name}}
             h3[f"ref_images.ref_image_{i}"] = [node, 0]
+        # отдельные звуки узла H3 нумеруются после звуков роликов; без ролика ref_audio_0 — это <Audio 1>
+        for i, name in enumerate(audios):
+            node = str(NODE_REF_AUDIO + i)
+            out[node] = {"class_type": "LoadAudio", "inputs": {"audio": name}}
+            h3[f"ref_audios.ref_audio_{i}"] = [node, 0]
         out[NODE_NOISE]["inputs"]["noise_seed"] = seed
-        out[NODE_VIDEO]["inputs"]["file"] = video
+        if video is not None:
+            out[NODE_VIDEO]["inputs"]["file"] = video
         out[NODE_SCHEDULER]["inputs"]["steps"] = steps
         out[NODE_SAVE]["inputs"]["video"]  # узел результата должен быть на месте
         if cfg > 1:  # два прохода на шаг; «негатив» — обнулённый текст того же задания, своего текста нет
@@ -343,18 +463,27 @@ def _load_workflow(name: str) -> dict:
     return workflows.unwrap(json.loads(path.read_text(encoding="utf-8")))
 
 
-def _generate(workflow: str, timeout_min: int, wf_args: dict, reference: Path, pictures: list, out: Path,
-              job_id: str, comfy, comfy_proc, report) -> Path:
-    """Генерация. Повтор (с тем же seed) — только если ComfyUI упал или перестал отвечать."""
+def _generate(workflow: str, timeout_min: int, wf_args: dict, reference, pictures: list, out: Path,
+              job_id: str, comfy, comfy_proc, report, voices: tuple = ()) -> Path:
+    """Генерация. Повтор (с тем же seed) — только если ComfyUI упал или перестал отвечать.
+    reference=None — без исходного ролика; voices — звуки-референсы."""
     client = _Client(comfy.url)
     for attempt in (1, 2):
         report(stage="generating" if attempt == 1 else "retry", attempt=attempt)
         uploaded = []
         try:
-            uploaded.append(client.upload_video(reference, f"{job_id}.mp4"))
+            video = None
+            if reference is not None:
+                video = client.upload_video(reference, f"{job_id}.mp4")
+                uploaded.append(video)
+            images, audios = [], []
             for picture in pictures:
-                uploaded.append(client.upload_image(picture))
-            wf = fill(_load_workflow(workflow), video=uploaded[0], images=tuple(uploaded[1:]), **wf_args)
+                images.append(client.upload_image(picture))
+                uploaded.append(images[-1])
+            for voice in voices:
+                audios.append(client.upload_audio(voice))
+                uploaded.append(audios[-1])
+            wf = fill(_load_workflow(workflow), video=video, images=tuple(images), audios=tuple(audios), **wf_args)
             return client.run(wf, out, timeout_min * 60)
         except ComfyError as e:
             log.warning("ref2v, попытка %d: %s", attempt, e)
@@ -379,6 +508,8 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
     if _loaded_preset != s["preset"]:  # модели обычных заданий или другого preset вместе с этими не держим
         unload_models(comfy)
         _loaded_preset = s["preset"]
+    if job.get("source_key") is None:
+        return process_refs(job, report, comfy, comfy_proc, s, t0)
     work = config.WORK_DIR / job["job_id"]
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
@@ -426,6 +557,125 @@ def process(job: dict, report, comfy, comfy_proc) -> dict:
             "video_url": up["url"], "url_expires": up["url_expires"], "key": up["key"], "bucket": up["bucket"],
             "duration": round(out["seconds"], 3), "width": out["width"], "height": out["height"],
             "fps": round(float(out["fps"]), 3), "frames": out["frames"], "seed": job["seed"],
+            "seconds_total": round(time.time() - t0),
+        }
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# --- новый ролик по референсам, без исходного ролика ---
+def finish_take(generated: Path, dst: Path, frames: int, made: dict) -> Path:
+    """Дубль в итоговом виде: кадр OUT_SIZE, 24 кадра/с, ровно frames кадров и звук, который сгенерировала модель.
+    Звук добавляется вторым проходом, как в assemble: одним проходом ffmpeg 5.1 обрезает хвост дорожки."""
+    w, h = OUT_SIZE
+    video = dst.with_name(f"{dst.stem}_video.mp4")
+    media.run("-i", generated, "-map", "0:v:0",
+              "-vf", f"fps={MODEL_FPS},scale={w}:{h}:flags=lanczos,setsar=1,tpad=stop_mode=clone:stop_duration=2",
+              "-frames:v", frames, "-c:v", "libx264", "-crf", "18", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+              "-movflags", "+faststart", video)
+    codec = ["copy"] if made["audio"] in ("aac", "mp3") else ["aac", "-b:a", "256k"]
+    _add_audio(video, generated, dst, float((frames + Fraction(1, 2)) / MODEL_FPS), codec, "-movflags", "+faststart")
+    video.unlink(missing_ok=True)
+    check_audio(dst, made, frames / MODEL_FPS)
+    return dst
+
+
+def _new_seed(used: list) -> int:
+    while True:
+        seed = random.randint(1, 2147483647)
+        if seed not in used:
+            return seed
+
+
+def process_refs(job: dict, report, comfy, comfy_proc, s: dict, t0: float) -> dict:
+    """Задание без source_key: до attempts дублей, стоп на первом, прошедшем проверку речи.
+    Дубли лежат до конца задания; в хранилище уходит лучший (наибольшее совпадение речи, при равенстве — первый),
+    даже если не прошёл ни один, остальные удаляются после загрузки."""
+    work = config.WORK_DIR / job["job_id"]
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    try:
+        pictures = fetch_images(job, work)
+        voices = fetch_audios(job, work)
+        size = canvas(*OUT_SIZE, s["resolution"])
+        frames = job.get("frames") or model_frames(job["length_s"])
+        out_frames = frames  # length_s ограничивает длину сверху, как у заданий с исходным роликом
+        if job.get("length_s") is not None:
+            out_frames = min(frames, max(1, round(job["length_s"] * MODEL_FPS)))
+        expected = " ".join(ln["text"] for ln in job.get("lines") or [])
+        need = (job["speech_min"] if job.get("speech_min") is not None else config.SPEECH_MATCH_MIN) if expected else None
+        timeout_min = config.REF2V_TIMEOUT_MIN if s["preset"] == "fast" else config.REF2V_FULL_TIMEOUT_MIN
+        log.info("ref2v без источника: preset %s, %d шагов, cfg %s, %dx%d, %d кадров, картинок %d, голосов %d, "
+                 "дублей до %d, проверка речи %s", s["preset"], s["steps"], s["cfg"], *size, frames, len(pictures),
+                 len(voices), job.get("attempts") or 1, need)
+
+        takes, files, error = [], {}, None
+        for n in range(1, (job.get("attempts") or 1) + 1):
+            seed = job["seed"] if n == 1 and job.get("seed") else _new_seed([t["seed"] for t in takes])
+            take = {"attempt": n, "seed": seed, "seconds": None, "speech_match": None, "heard": None, "passed": False}
+            takes.append(take)
+            t_take = time.time()
+
+            def take_report(stage, attempt, n=n):  # attempt в статусе — номер дубля, а не повтор после сбоя ComfyUI
+                report(stage=stage, attempt=n)
+
+            try:
+                generated = _generate(s["workflow"], timeout_min,
+                                      {"prompt": job["prompt"], "size": size, "frames": frames, "seed": seed,
+                                       "audio": False, "steps": s["steps"], "cfg": s["cfg"]},
+                                      None, pictures, work / f"take{n}_generated.mp4", f"{job['job_id']}_t{n}",
+                                      comfy, comfy_proc, take_report, voices=tuple(voices))
+                report(stage="checking", attempt=n)
+                made = inspect(generated)
+                if made["seconds"] < frames / MODEL_FPS - 0.5:
+                    raise JobError(f"модель вернула {made['seconds']:.2f} с вместо {frames / MODEL_FPS:.2f} с", kind="infra")
+                if not made["audio"]:
+                    raise JobError("в сгенерированном ролике нет звука", kind="infra")
+                path = finish_take(generated, work / f"take{n}.mp4", out_frames, made)
+            except (JobError, media.MediaError) as e:
+                # дубль не получился (сбой ComfyUI, битый ролик) — следующий дубль может получиться
+                log.warning("ref2v: дубль %d не получился: %s", n, e)
+                error = e if isinstance(e, JobError) else JobError(str(e), kind="infra")
+                take.update(error=str(e)[:500], seconds=round(time.time() - t_take))
+                continue
+            files[n] = path
+            if expected:
+                try:
+                    words = checks.transcribe(path, job.get("language") or "Russian")
+                except Exception as e:  # Whisper не работает — дальше дубли не проверить, задание падает
+                    raise JobError(f"ref2v: проверка речи не работает: {e}", kind="infra")
+                take["heard"] = " ".join(w["w"] for w in words)
+                take["speech_match"] = checks.speech_match(expected, words)
+                take["passed"] = take["speech_match"] >= need
+            else:
+                take["passed"] = True  # проверять нечего: годится первый получившийся дубль
+            take["seconds"] = round(time.time() - t_take)
+            log.info("ref2v: дубль %d — seed %d, речь %s, %s", n, seed, take["speech_match"],
+                     "прошёл" if take["passed"] else "не прошёл")
+            if take["passed"]:
+                break
+
+        if not files:
+            raise error or JobError("ref2v: ни один дубль не получился", kind="infra")
+        best = max((t for t in takes if t["attempt"] in files),
+                   key=lambda t: (t["speech_match"] if t["speech_match"] is not None else -1.0, -t["attempt"]))
+        final = files[best["attempt"]]
+        out = inspect(final)
+        if (out["width"], out["height"], out["frames"]) != (*OUT_SIZE, out_frames):
+            raise JobError(f"итог {out['width']}x{out['height']}, {out['frames']} кадров вместо "
+                           f"{OUT_SIZE[0]}x{OUT_SIZE[1]}, {out_frames}", kind="infra")
+
+        report(stage="uploading", attempt=best["attempt"])
+        up = storage.upload(final, job["result_key"])
+        for n, path in files.items():  # остальные дубли — только после загрузки
+            if n != best["attempt"]:
+                path.unlink(missing_ok=True)
+        return {
+            "video_url": up["url"], "url_expires": up["url_expires"], "key": up["key"], "bucket": up["bucket"],
+            "duration": round(out["seconds"], 3), "width": out["width"], "height": out["height"],
+            "fps": round(float(out["fps"]), 3), "frames": out["frames"], "seed": best["seed"],
+            "passed": best["passed"], "attempt": best["attempt"], "speech_match": best["speech_match"],
+            "speech_min": need, "attempts": takes,
             "seconds_total": round(time.time() - t0),
         }
     finally:
