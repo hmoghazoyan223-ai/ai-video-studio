@@ -14,8 +14,9 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 # PyTorch под CUDA 13.0 (ComfyUI с H3 без него работает очень медленно).
+# версии образа f0df7c4, на которых снят тест полной H3 (17 дек 2026)
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cu130
-RUN pip install torch torchvision torchaudio --index-url ${TORCH_INDEX} \
+RUN pip install torch==2.14.1+cu130 torchvision==0.29.1+cu130 torchaudio==2.11.0+cu130 --index-url ${TORCH_INDEX} \
  && pip freeze | grep -E '^(torch|torchvision|torchaudio)==' > /constraints.txt \
  && cat /constraints.txt
 
@@ -25,7 +26,7 @@ RUN git clone --filter=blob:none https://github.com/comfyanonymous/ComfyUI /opt/
  && cd /opt/ComfyUI && git checkout ${COMFYUI_REF} && git rev-parse HEAD > /opt/COMFYUI_COMMIT \
  && pip install -c /constraints.txt -r requirements.txt
 
-ARG KJNODES_REF=main
+ARG KJNODES_REF=01cec8f4519e35fdbd4f3e40c8e72bcf3fe692db
 RUN git clone --filter=blob:none https://github.com/kijai/ComfyUI-KJNodes /opt/ComfyUI/custom_nodes/ComfyUI-KJNodes \
  && cd /opt/ComfyUI/custom_nodes/ComfyUI-KJNodes && git checkout ${KJNODES_REF} \
  && pip install -c /constraints.txt -r requirements.txt

@@ -19,7 +19,7 @@ STORY = {
     "workflows/fasth3.json": "de1fe5b1cc0a643f313a766c046e53f5168ad33c1d6fc8895f507d1f4badce49",
     "workflows/h3_i2v.json": "00e7472f52f231cb66d09b70653d8a3e707a70a8598084d76ff472acbe3c5c62",  # V45 (17 Dec 2026): полная H3, одобрено владельцем
     "tests/test_e2e.py": "261d356e76c35791fe30736bb4954d9aed034aba0bba50a22f22e7c58fa76c63",
-    "Dockerfile": "d54c55dc9bd01ab192674bc45d5d2deb6cf9b706e2d3ed93d9e58ce71d76c171",
+    "Dockerfile": "887e24e573982ec55721ae1a1d6241b45423b80c638be00be6e03e2b15d4d1c1",
     "docker/entrypoint.sh": "92a177c9fe998af98ed60202147fc9330fd1d38d50449f5e0c18a41a5d5e65cf",
 }
 
