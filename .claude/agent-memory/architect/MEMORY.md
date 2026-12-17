@@ -1,0 +1,1 @@
+- [Worker architecture map](worker_architecture_map.md) — ai-video-studio RunPod worker: flow, files, timeouts, weak points (2026-12-17)
