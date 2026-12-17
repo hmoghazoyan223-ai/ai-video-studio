@@ -52,7 +52,7 @@ def generate(pid: str, wf: dict):
     name = f"MiniMax_H3_{len(STATE['runs']):04d}.mp4"
     (OUT / "video").mkdir(exist_ok=True)
     make_clip(OUT / "video" / name, seconds, inputs.get("width", 768), inputs.get("height", 1376))
-    STATE["runs"].append({"prompt": inputs.get("text", ""), "seconds": seconds, "seed": inputs.get("noise_seed"),
+    STATE["runs"].append({"prompt": inputs.get("text", "") or inputs.get("prompt", ""), "unet": inputs.get("unet_name"), "seconds": seconds, "seed": inputs.get("noise_seed"),
                           "image": inputs.get("image"), "size": (inputs.get("width"), inputs.get("height"))})
     STATE["history"][pid] = {"status": {"completed": True, "status_str": "success"},
                              "outputs": {"20": {"images": [{"filename": name, "subfolder": "video", "type": "output"}],

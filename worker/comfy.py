@@ -25,6 +25,7 @@ class ComfyProcess:
 
     def __init__(self):
         self.proc = None
+        self.clients = []   # клиенты, чей «загруженный воркфлоу» сбрасывается при перезапуске ComfyUI
 
     def start(self):
         if not config.COMFY_MANAGED:
@@ -36,11 +37,6 @@ class ComfyProcess:
         cmd = [sys.executable, "main.py", "--listen", listen, "--port", str(config.COMFY_PORT)]
         if config.COMFY_PUBLIC:
             cmd += ["--enable-cors-header", "*"]
-        try:
-            import sageattention  # noqa: F401
-            cmd.append("--use-sage-attention")
-        except ImportError:
-            pass
         log.info("запуск ComfyUI: %s", " ".join(cmd))
         self.proc = subprocess.Popen(cmd, cwd=config.COMFY_DIR, stdout=logfile, stderr=subprocess.STDOUT)
 
@@ -57,12 +53,25 @@ class ComfyProcess:
                 self.proc.wait(30)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+        for c in self.clients:
+            c.loaded = None
         self.start()
 
 
 class ComfyClient:
     def __init__(self, url=None):
         self.url = (url or config.COMFY_URL).rstrip("/")
+        self.loaded = None   # тег воркфлоу, чьи модели сейчас в видеопамяти ComfyUI
+
+    def use(self, tag: str):
+        """Перед генерацией: если воркфлоу сменился, просит ComfyUI выгрузить прежние модели (лучшее усилие)."""
+        if tag == self.loaded:
+            return
+        try:
+            requests.post(f"{self.url}/free", json={"unload_models": True, "free_memory": True}, timeout=30)
+        except requests.RequestException as e:
+            log.warning("модели не выгружены: %s", e)
+        self.loaded = tag
 
     def ready(self):
         try:

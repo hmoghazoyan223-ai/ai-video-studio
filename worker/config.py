@@ -23,7 +23,7 @@ COMFY_MANAGED = os.environ.get("COMFY_MANAGED", "1") == "1"  # воркер са
 STUDIO_DIR = Path(os.environ.get("STUDIO_DIR", "/workspace/studio"))
 BUILTIN_WORKFLOWS = Path(os.environ.get("BUILTIN_WORKFLOWS", Path(__file__).resolve().parent.parent / "workflows"))
 WORKFLOW_DIRS = [STUDIO_DIR / "workflows", BUILTIN_WORKFLOWS]
-WORKER_VERSION = "2026-12-13.1"  # показывается в /health: у всех подов должна быть одна версия
+WORKER_VERSION = "2026-12-18.1"  # показывается в /health: у всех подов должна быть одна версия
 
 # Несколько подов могут делить один сетевой том. У каждого своя папка заданий, иначе под после перезапуска
 # подхватит и переделает чужие задания. RUNPOD_POD_ID задаёт сам RunPod.
@@ -41,6 +41,7 @@ TOTAL_SECONDS = _float("TOTAL_SECONDS", 20.0)
 
 MAX_ATTEMPTS = _int("MAX_ATTEMPTS", 3)
 PART_TIMEOUT_MIN = _int("PART_TIMEOUT_MIN", 20)
+H3I2V_TIMEOUT_MIN = _int("H3I2V_TIMEOUT_MIN", 45)   # полная H3 (workflow h3_i2v): 20,6-24,3 мин на попытку вместе с загрузкой моделей
 REF2V_TIMEOUT_MIN = _int("REF2V_TIMEOUT_MIN", 60)   # лимит на генерацию ref2v, preset fast
 REF2V_FULL_TIMEOUT_MIN = _int("REF2V_FULL_TIMEOUT_MIN", 85)  # preset full: 20 шагов ≈ 78 мин; предел движка — 90
 SPEECH_MATCH_MIN = _float("SPEECH_MATCH_MIN", 0.85)

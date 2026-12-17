@@ -3,7 +3,7 @@
 GET  /health               готов ли воркер (без токена)
 POST /jobs                 принять задание → 202 {"job_id"}; тот же story_id → то же задание
 GET  /jobs/<job_id>        статус и результат
-PUT  /workflows/<name>     загрузить воркфлоу ComfyUI (формат API): fasth3 | h3_full
+PUT  /workflows/<name>     загрузить воркфлоу ComfyUI (формат API): fasth3 (h3_i2v — только из образа)
 Все запросы, кроме /health, — с заголовком  Authorization: Bearer <STUDIO_TOKEN>.
 """
 import hmac
@@ -93,6 +93,15 @@ class JobManager:
                 raise pipeline.JobError(ref2v.missing_message(missing), kind="infra")
         else:
             job = pipeline.validate(data)
+            if job.get("workflow") == "h3_i2v":  # нет модели — отказ сразу (400 с причиной), в очередь не ставим
+                try:
+                    missing = workflows.missing_models("h3_i2v")
+                except workflows.WorkflowError as e:
+                    raise pipeline.JobError(f"воркфлоу h3_i2v недоступен на этом поде: {e}", kind="infra")
+                if missing:
+                    msg = "нет файлов моделей для h3_i2v: " + ", ".join(missing)
+                    log.error(msg)
+                    raise pipeline.JobError(msg, kind="infra")
         with self.lock:
             old = self.by_story.get(job["story_id"])
             if old and self.jobs[old]["status"] != "failed":
@@ -225,9 +234,15 @@ def make_handler(mgr: JobManager):
             if self.path == "/health":
                 comfy_ok = mgr.comfy.ready()
                 wfs = workflows.available()
+                story = workflows.story_workflows()
+                try:
+                    h3_ready = "h3_i2v" in story and not workflows.missing_models("h3_i2v")
+                except workflows.WorkflowError:
+                    h3_ready = False
                 return self._send(200, {
                     "ready": comfy_ok and "fasth3" in wfs and whisper_ready(),
                     "comfy": comfy_ok, "workflows": wfs, "whisper": whisper_ready(),
+                    "story_workflows": story, "h3_i2v_ready": h3_ready,
                     "running": mgr.running, "queue": mgr.q.qsize(), "pod_id": config.POD_ID or None, "worker_version": config.WORKER_VERSION,
                     "comfyui_commit": Path("/opt/COMFYUI_COMMIT").read_text().strip() if Path("/opt/COMFYUI_COMMIT").exists() else None,
                 })
@@ -287,6 +302,7 @@ def main():
     comfy_proc = ComfyProcess()
     comfy_proc.start()
     comfy = ComfyClient()
+    comfy_proc.clients.append(comfy)
     mgr = JobManager(comfy, comfy_proc)
     threading.Thread(target=mgr.loop, daemon=True).start()
     threading.Thread(target=mgr.idle_watchdog, daemon=True).start()

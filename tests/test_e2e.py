@@ -270,6 +270,143 @@ def main():
     check(f[m["frames"][0]]["inputs"][m["frames"][1]] == 311, "fasth3 из образа получает 311 кадров")
     check(checks.speech_match("Вы правда меня не узнаёте?", [{"w": "вы"}, {"w": "пра́вда"}, {"w": "меня"}, {"w": "не"}, {"w": "узнаете"}]) == 1.0,
           "ударения и ё не мешают сравнению")
+
+    print("7. h3_i2v: полная H3 по полю workflow (V45)")
+    import shutil
+    import types
+    from worker import comfy as comfy_mod, pipeline, workflows
+    builtin = TMP / "builtin"
+    builtin.mkdir()
+    shutil.copy(ROOT / "workflows/h3_i2v.json", builtin / "h3_i2v.json")
+    config.BUILTIN_WORKFLOWS = builtin
+    config.COMFY_DIR = TMP / "comfy"
+    volume = config.WORKFLOW_DIRS[0]
+
+    def sjob(sid, **extra):
+        return {"story_id": sid, "language": "Russian",
+                "part1": {"prompt": prompt(P1), "image_b64": png_b64(), "frames": 362, "seconds": 15},
+                "lines": [{"part": 1, "speaker": "A" if i % 2 == 0 else "V", "text": t} for i, t in enumerate(P1)], **extra}
+
+    def send(sid, **extra):
+        return requests.post(f"{API}/jobs", headers=AUTH, json=sjob(sid, **extra))
+
+    def run_ok(sid, **extra):
+        before = len(fake_comfy.STATE["runs"])
+        r = send(sid, **extra)
+        check(r.status_code == 202, f"{sid} принято: {r.text[:120]}")
+        st, _ = wait_done(r.json()["job_id"])
+        return st, fake_comfy.STATE["runs"][before:]
+
+    h = requests.get(f"{API}/health").json()
+    check(h["story_workflows"] == ["fasth3", "h3_i2v"] and h["h3_i2v_ready"] is False and h["ready"] is True,
+          f"health: story_workflows, моделей нет — h3_i2v_ready false, ready как раньше: {h['story_workflows']}")
+    r = send("h3_nomodels", workflow="h3_i2v")
+    check(r.status_code == 400 and "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors" in r.json()["error"]
+          and "vae/minimax_h3_audio_vae_fp32.safetensors" in r.json()["error"], f"нет файлов моделей — 400 с именами: {r.json()['error'][:90]}")
+    st, _ = run_ok("h3_plain_nomodels")
+    check(st["status"] == "done", "обычное задание не зависит от моделей h3_i2v")
+    models = config.COMFY_DIR / "models"
+    for sub, f in (("diffusion_models", "minimax_h3_fl2va_pruned_int8_convrot.safetensors"),
+                   ("text_encoders", "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"),
+                   ("vae", "minimax_h3_video_vae_int8_convrot.safetensors"), ("vae", "minimax_h3_audio_vae_fp32.safetensors")):
+        (models / sub).mkdir(parents=True, exist_ok=True)
+        (models / sub / f).write_bytes(b"x")
+    check(requests.get(f"{API}/health").json()["h3_i2v_ready"] is True, "модели на месте — h3_i2v_ready true")
+
+    m = workflows.detect(workflows.unwrap(json.loads((ROOT / "workflows/h3_i2v.json").read_text(encoding="utf-8"))))
+    check(m == {"image": ["10", "image"], "prompt": ["20", "prompt"], "frames": ["20", "length"], "seed": ["30", "noise_seed"],
+                "width": ["20", "width"], "height": ["20", "height"]}, f"поля h3_i2v найдены автоматически: {m}")
+    check(not (ROOT / "workflows/h3_i2v.nodes.json").exists(), "h3_i2v.nodes.json не нужен")
+    check(pipeline.SINGLE_FRAMES.__contains__(362), "362 кадра — в сетке 17k+5")
+
+    print("7а. задание без workflow — как раньше, h3_full на томе не используется даже на последней попытке")
+    volume.mkdir(parents=True, exist_ok=True)
+    shutil.copy(ROOT / "workflows/h3_i2v.json", volume / "h3_full.json")
+    fake_comfy.STATE["fail_first"] = 2   # две неудачи: третья попытка раньше была бы h3_full
+    st, runs = run_ok("h3_default")
+    check(st["status"] == "done" and len(runs) == 3 and all(r_["unet"] is None and r_["size"] == (768, 1376) for r_ in runs),
+          f"три попытки FastH3, кадр 768x1376: {[r_['unet'] for r_ in runs]}")
+    p1 = st["result"]["part1"]
+    check(p1["model"] == "fasth3" and p1["attempt"] == 3 and "workflow" not in p1 and "source" not in p1, f"meta как раньше: {sorted(p1)}")
+
+    print("7б. workflow=h3_i2v: из образа, не с тома; кадр 768x1344; 362 кадра")
+    shutil.copy(ROOT / "tests/sample_workflow_api.json", volume / "h3_i2v.json")   # подмена на томе должна игнорироваться
+    st, runs = run_ok("h3_main", workflow="h3_i2v", attempts=2)
+    check(st["status"] == "done" and len(runs) == 1 and runs[0]["unet"] == "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+          "сгенерировано полной H3 из образа")
+    check(runs[0]["size"] == (768, 1344) and abs(runs[0]["seconds"] - 362 / 24) < 0.01, f"кадр {runs[0]['size']}, {runs[0]['seconds']:.2f} с")
+    p1 = st["result"]["part1"]
+    check(p1["model"] == "h3_i2v" and p1["workflow"] == "h3_i2v" and p1["source"] == "image", f"meta: {p1['model']}, {p1['workflow']}, {p1['source']}")
+    check((st["result"]["width"], st["result"]["height"]) == (720, 1280) and abs(st["result"]["duration"] - 362 / 24) <= 0.05, "итог 720x1280")
+    up = fake_comfy.STATE["uploads"][-1]
+    check(len(fake_comfy.STATE["sent"][up][1]) > 1000, "стартовая картинка загружена")
+    check(workflows.path_for("h3_i2v") == builtin / "h3_i2v.json" and workflows.path_for("h3_i2v.nodes") is None,
+          "путь h3_i2v — только папка образа")
+    try:
+        workflows.load("h3_full")
+        check(False, "h3_full загружен")
+    except workflows.WorkflowError:
+        check(True, "h3_full из загрузчика убран")
+
+    print("7в. attempts")
+    fake_comfy.STATE["fail_first"] = 1
+    st, runs = run_ok("h3_att1", workflow="h3_i2v", attempts=1)
+    check(st["status"] == "failed" and len(runs) == 1 and "1 попытки" in st["error"]["message"], f"attempts=1 — ровно одна попытка: {st['error']['message'][:80]}")
+    fake_comfy.STATE["fail_first"] = 1
+    st, runs = run_ok("h3_att2", workflow="h3_i2v", attempts=2)
+    check(st["status"] == "done" and len(runs) == 2 and st["result"]["part1"]["attempt"] == 2, "attempts=2 — вторая попытка успешна")
+    fake_comfy.STATE["fail_first"] = config.MAX_ATTEMPTS - 1
+    st, runs = run_ok("h3_att_default", workflow="h3_i2v")
+    check(st["status"] == "done" and len(runs) == config.MAX_ATTEMPTS, f"без attempts — до MAX_ATTEMPTS попыток ({len(runs)})")
+    fake_comfy.STATE["fail_first"] = 0
+
+    print("7г. проверка полей задания")
+    for extra, text in (({"workflow": "nope"}, "неизвестный workflow"), ({"workflow": "h3_full"}, "h3_full"),
+                        ({"workflow": "fasth3", "part2": {"prompt": prompt(P2), "frames": 124, "seconds": 5}}, "две части + workflow"),
+                        ({"attempts": 0}, "attempts 0"), ({"attempts": config.MAX_ATTEMPTS + 1}, "attempts больше MAX"),
+                        ({"attempts": "2"}, "attempts строка"), ({"attempts": True}, "attempts bool"), ({"workflow": ""}, "пустой workflow")):
+        r = send("h3_bad", **extra)
+        check(r.status_code == 400, f"{text} — 400: {r.json().get('error', '')[:70]}")
+    for n in ("h3_i2v", "h3_full"):
+        r = requests.put(f"{API}/workflows/{n}", headers=AUTH, json=json.loads((ROOT / "tests/sample_workflow_api.json").read_text()))
+        check(r.status_code == 400, f"PUT /workflows/{n} — 400")
+    check((volume / "h3_i2v.json").read_bytes() == (ROOT / "tests/sample_workflow_api.json").read_bytes(), "файл на томе PUT не затронут")
+
+    print("7д. выгрузка моделей при смене воркфлоу")
+    free0 = fake_comfy.STATE["free"]
+    run_ok("h3_free_1", workflow="h3_i2v")
+    run_ok("h3_free_2", workflow="h3_i2v")
+    check(fake_comfy.STATE["free"] == free0 + 0, f"тот же воркфлоу подряд — без /free (после прошлых заданий уже h3_i2v): {fake_comfy.STATE['free'] - free0}")
+    run_ok("h3_free_3")
+    check(fake_comfy.STATE["free"] == free0 + 1, "смена на fasth3 — один /free")
+    run_ok("h3_free_4")
+    check(fake_comfy.STATE["free"] == free0 + 1, "повтор fasth3 — без /free")
+    run_ok("h3_free_5", workflow="h3_i2v")
+    check(fake_comfy.STATE["free"] == free0 + 2, "смена на h3_i2v — ещё один /free")
+    client = comfy_mod.ComfyClient("http://127.0.0.1:18188")
+    proc = comfy_mod.ComfyProcess()
+    proc.clients.append(client)
+    launched = []
+    config.COMFY_MANAGED = True
+    config.LOG_DIR = TMP / "logs"
+    real_popen = comfy_mod.subprocess.Popen
+    comfy_mod.subprocess.Popen = lambda cmd, **kw: launched.append(cmd) or types.SimpleNamespace(poll=lambda: None, terminate=lambda: None, wait=lambda t=None: 0, kill=lambda: None)
+    sys.modules["sageattention"] = types.ModuleType("sageattention")   # модуль есть — флаг всё равно не добавляется
+    try:
+        free1 = fake_comfy.STATE["free"]
+        client.use("h3_i2v"); client.use("h3_i2v")
+        check(fake_comfy.STATE["free"] == free1 + 1, "клиент: первый use — /free, повтор — нет")
+        proc.start(); proc.restart()
+        check(client.loaded is None, "перезапуск ComfyUI сбрасывает загруженный воркфлоу")
+        client.use("h3_i2v")
+        check(fake_comfy.STATE["free"] == free1 + 2, "после перезапуска — /free снова")
+        check(len(launched) == 2 and not any("--use-sage-attention" in c for c in launched), f"нет --use-sage-attention: {launched[0][2:]}")
+    finally:
+        comfy_mod.subprocess.Popen = real_popen
+        del sys.modules["sageattention"]
+        config.COMFY_MANAGED = False
+    check("comfy_proc.clients.append(comfy)" in (ROOT / "worker/app.py").read_text(encoding="utf-8"), "воркер связывает клиента с процессом ComfyUI")
+
     print("\nВСЕ ПРОВЕРКИ ПРОЙДЕНЫ")
 
 

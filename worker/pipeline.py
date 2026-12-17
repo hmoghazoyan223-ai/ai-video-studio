@@ -1,6 +1,6 @@
 """Один ролик: картинки → часть 1 → часть 2 → склейка → проверки → слова → загрузка.
 Задание без part2 — ролик из одной части: часть 1 → проверки → слова → загрузка, без продолжения и склейки.
-Брак переделывается сразу: новый seed, на последней попытке — полная H3 (если её воркфлоу есть)."""
+Брак переделывается сразу: новый seed. Воркфлоу задания — поле workflow (fasth3 по умолчанию, h3_i2v — полная H3)."""
 import base64
 import logging
 import math
@@ -39,6 +39,13 @@ def validate(job: dict) -> dict:
     job.setdefault("language", "Russian")
     job.setdefault("lines", [])
     parts = (1, 2) if "part2" in job else (1,)
+    if "workflow" in job:
+        if job["workflow"] not in workflows.STORY_WORKFLOWS:
+            raise JobError(f"workflow — одно из {', '.join(workflows.STORY_WORKFLOWS)}")
+        if parts != (1,):
+            raise JobError("workflow задаётся только для ролика из одной части (без part2)")
+    if "attempts" in job and (type(job["attempts"]) is not int or not 1 <= job["attempts"] <= config.MAX_ATTEMPTS):
+        raise JobError(f"attempts — целое число 1 .. {config.MAX_ATTEMPTS}")
     for n in parts:
         part = job.get(f"part{n}")
         if not isinstance(part, dict):
@@ -285,6 +292,8 @@ def _process_single(job: dict, work: Path, t0: float, report, comfy, comfy_proc)
     src = _fetch_image(job, 1, work / "src1")
     picture = media.probe(src)
     gen, out = single_sizes(picture["width"], picture["height"])
+    if job.get("workflow") in workflows.SIZES:  # полная H3: свой кадр, всегда вертикальный итог
+        gen, out = workflows.SIZES[job["workflow"]], (config.OUT_W, config.OUT_H)
     image = media.prepare_image(src, work / "start1.png", gen)
     seconds = job["part1"]["frames"] / config.FPS
     # воркфлоу с узлом длительности считает кадры из секунд: даём точные, а не округлённые вверх из задания
@@ -334,12 +343,13 @@ def _fetch_image(job: dict, n: int, dst: Path) -> Path:
 def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speech_until=None, size=None, seconds=None):
     part = job[f"part{n}"]
     expected = " ".join(ln["text"] for ln in job["lines"] if ln["part"] == n)
-    have = workflows.available()
+    name = job.get("workflow") or "fasth3"
+    attempts = job.get("attempts") or config.MAX_ATTEMPTS
+    timeout = (config.H3I2V_TIMEOUT_MIN if name == "h3_i2v" else config.PART_TIMEOUT_MIN) * 60
     image_name = None
     issues = []
     kind = "infra"
-    for attempt in range(1, config.MAX_ATTEMPTS + 1):
-        name = "h3_full" if attempt == config.MAX_ATTEMPTS > 1 and "h3_full" in have else "fasth3"
+    for attempt in range(1, attempts + 1):
         report(stage=f"part{n}" if attempt == 1 else "retry", part=n, attempt=attempt)
         seed = random.randint(1, 2**31 - 1)
         t_part = time.time()
@@ -349,7 +359,8 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
             wf, mapping = workflows.load(name)
             filled = workflows.fill(wf, mapping, prompt=part["prompt"], image=image_name,
                                     frames=part["frames"], seconds=seconds or part["seconds"], seed=seed, size=size)
-            clip = comfy.run(filled, work / f"part{n}_a{attempt}.mp4", config.PART_TIMEOUT_MIN * 60)
+            comfy.use(name)
+            clip = comfy.run(filled, work / f"part{n}_a{attempt}.mp4", timeout)
         except ComfyError as e:
             issues = [str(e)]
             kind = "infra"
@@ -372,7 +383,10 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
             if speech_until and words and words[-1]["end"] > speech_until:
                 issues.append(f"речь заканчивается на {words[-1]['end']:.2f} с — попадёт под обрезку ({speech_until:.2f} с)")
         if not issues:
-            return clip, {"model": name, "seed": seed, "attempt": attempt, "speech_match": match,
-                          "seconds": round(time.time() - t_part), "words": words}
+            meta = {"model": name, "seed": seed, "attempt": attempt, "speech_match": match,
+                    "seconds": round(time.time() - t_part), "words": words}
+            if name == "h3_i2v":
+                meta.update(workflow=name, source="image")
+            return clip, meta
         log.warning("часть %d, попытка %d — брак: %s", n, attempt, "; ".join(issues))
-    raise JobError(f"часть {n} не прошла проверку за {config.MAX_ATTEMPTS} попытки: {'; '.join(issues)}", kind=kind)
+    raise JobError(f"часть {n} не прошла проверку за {attempts} попытки: {'; '.join(issues)}", kind=kind)

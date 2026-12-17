@@ -1,7 +1,8 @@
 """Воркфлоу ComfyUI в формате API: загрузка, поиск нужных полей, подстановка значений.
 
-Воркфлоу:  fasth3  — основной (FastH3 I2V), h3_full — полная H3 для последней попытки (необязателен).
-Файлы ищутся сначала на томе (/workspace/studio/workflows/<name>.json), потом в образе (/app/workflows).
+Воркфлоу историй:  fasth3 — основной (FastH3 I2V); h3_i2v — полная H3 image-to-video, выбирается заданием (поле workflow).
+fasth3 ищется сначала на томе (/workspace/studio/workflows/<name>.json), потом в образе (/app/workflows).
+h3_i2v берётся ТОЛЬКО из образа (вместе с h3_i2v.nodes.json): общий том его не подменяет.
 Поля находятся автоматически. Если автопоиск ошибся — рядом кладётся <name>.nodes.json, например:
   {"prompt": ["12", "text"], "image": ["7", "image"], "duration": ["15", "duration"], "seed": ["15", "noise_seed"]}
 """
@@ -11,7 +12,14 @@ from pathlib import Path
 
 from . import config
 
-NAMES = ("fasth3", "h3_full")
+NAMES = ("fasth3",)                      # что можно загрузить через PUT /workflows
+STORY_WORKFLOWS = ("fasth3", "h3_i2v")   # что задание может выбрать полем workflow
+IMAGE_ONLY = ("h3_i2v",)                 # только из образа, не с тома
+SIZES = {"h3_i2v": (768, 1344)}          # кадр генерации воркфлоу; у остальных — GEN_W x GEN_H
+# загрузчики моделей: класс узла -> (поле с именем файла, папки ComfyUI; первая основная)
+LOADERS = {"UNETLoader": ("unet_name", ("diffusion_models", "unet")),
+           "CLIPLoader": ("clip_name", ("text_encoders", "clip")),
+           "VAELoader": ("vae_name", ("vae",))}
 PROMPT_KEYS = ("text", "prompt", "positive_prompt")
 FRAME_KEYS = ("length", "num_frames", "frames", "video_length")
 SECOND_KEYS = ("duration", "seconds", "duration_seconds")
@@ -23,7 +31,8 @@ class WorkflowError(RuntimeError):
 
 
 def path_for(name: str):
-    for d in config.WORKFLOW_DIRS:
+    dirs = [config.BUILTIN_WORKFLOWS] if name.split(".")[0] in IMAGE_ONLY else config.WORKFLOW_DIRS
+    for d in dirs:
         p = d / f"{name}.json"
         if p.exists():
             return p
@@ -32,6 +41,24 @@ def path_for(name: str):
 
 def available():
     return [n for n in NAMES if path_for(n)]
+
+
+def story_workflows():
+    """Воркфлоу историй, которые есть на поде (h3_i2v — только запеченный в образ)."""
+    return [n for n in STORY_WORKFLOWS if path_for(n)]
+
+
+def missing_models(name: str) -> list:
+    """Файлов моделей из загрузчиков воркфлоу name, которых нет в папке models: ["diffusion_models/<файл>", ...]."""
+    wf, _ = load(name)
+    root = config.COMFY_DIR / "models"
+    out = []
+    for node in wf.values():
+        field, folders = LOADERS.get(node.get("class_type"), (None, None))
+        file = node.get("inputs", {}).get(field) if field else None
+        if file and not any((root / f / file).is_file() for f in folders):
+            out.append(f"{folders[0]}/{file}")
+    return out
 
 
 def unwrap(data: dict) -> dict:
@@ -93,6 +120,8 @@ def mapping_for(name: str, wf: dict) -> dict:
 
 
 def load(name: str):
+    if name not in STORY_WORKFLOWS:
+        raise WorkflowError(f"воркфлоу {name} не для историй: одно из {STORY_WORKFLOWS}")
     p = path_for(name)
     if not p:
         raise WorkflowError(f"нет воркфлоу {name}.json")
