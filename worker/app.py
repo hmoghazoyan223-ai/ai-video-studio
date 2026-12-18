@@ -93,13 +93,13 @@ class JobManager:
                 raise pipeline.JobError(ref2v.missing_message(missing), kind="infra")
         else:
             job = pipeline.validate(data)
-            if job.get("workflow") == "h3_i2v":  # нет модели — отказ сразу (400 с причиной), в очередь не ставим
+            if job.get("workflow") in ("h3_i2v", "h3_t2v"):  # нет модели — отказ сразу (400 с причиной), в очередь не ставим
                 try:
-                    missing = workflows.missing_models("h3_i2v")
+                    missing = workflows.missing_models(job["workflow"])
                 except workflows.WorkflowError as e:
-                    raise pipeline.JobError(f"воркфлоу h3_i2v недоступен на этом поде: {e}", kind="infra")
+                    raise pipeline.JobError(f"воркфлоу {job['workflow']} недоступен на этом поде: {e}", kind="infra")
                 if missing:
-                    msg = "нет файлов моделей для h3_i2v: " + ", ".join(missing)
+                    msg = f"нет файлов моделей для {job['workflow']}: " + ", ".join(missing)
                     log.error(msg)
                     raise pipeline.JobError(msg, kind="infra")
         with self.lock:
@@ -239,10 +239,14 @@ def make_handler(mgr: JobManager):
                     h3_ready = "h3_i2v" in story and not workflows.missing_models("h3_i2v")
                 except workflows.WorkflowError:
                     h3_ready = False
+                try:
+                    t2v_ready = "h3_t2v" in story and not workflows.missing_models("h3_t2v")
+                except workflows.WorkflowError:
+                    t2v_ready = False
                 return self._send(200, {
                     "ready": comfy_ok and "fasth3" in wfs and whisper_ready(),
                     "comfy": comfy_ok, "workflows": wfs, "whisper": whisper_ready(),
-                    "story_workflows": story, "h3_i2v_ready": h3_ready,
+                    "story_workflows": story, "h3_i2v_ready": h3_ready, "h3_t2v_ready": t2v_ready,
                     "running": mgr.running, "queue": mgr.q.qsize(), "pod_id": config.POD_ID or None, "worker_version": config.WORKER_VERSION,
                     "comfyui_commit": Path("/opt/COMFYUI_COMMIT").read_text().strip() if Path("/opt/COMFYUI_COMMIT").exists() else None,
                 })

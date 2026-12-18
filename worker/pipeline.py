@@ -44,6 +44,8 @@ def validate(job: dict) -> dict:
             raise JobError(f"workflow — одно из {', '.join(workflows.STORY_WORKFLOWS)}")
         if parts != (1,):
             raise JobError("workflow задаётся только для ролика из одной части (без part2)")
+    if "seed" in job and (type(job["seed"]) is not int or not 0 <= job["seed"] < 2**32):
+        raise JobError("seed — целое число 0 .. 4294967295")
     if "attempts" in job and (type(job["attempts"]) is not int or not 1 <= job["attempts"] <= config.MAX_ATTEMPTS):
         raise JobError(f"attempts — целое число 1 .. {config.MAX_ATTEMPTS}")
     for n in parts:
@@ -55,7 +57,10 @@ def validate(job: dict) -> dict:
             raise JobError(f"part{n}.prompt не в формате H3 (нет integrated_multimodal_description:)")
         if part.get("image") and not job.get("folder"):
             raise JobError(f"part{n}.image работает только с job_key (папка истории в хранилище)")
-        if n == 1 and not has_image(part):
+        if job.get("workflow") in workflows.TEXT_ONLY:
+            if has_image(part):
+                raise JobError("h3_t2v — без картинки (image / image_url / image_b64 не нужны)")
+        elif n == 1 and not has_image(part):
             raise JobError("нет картинки части 1 (image, image_url или image_b64)")
         part.setdefault("frames", DEFAULTS[n][0])
         part.setdefault("seconds", DEFAULTS[n][1])
@@ -289,12 +294,16 @@ def single_sizes(width: int, height: int) -> tuple:
 
 
 def _process_single(job: dict, work: Path, t0: float, report, comfy, comfy_proc) -> dict:
-    src = _fetch_image(job, 1, work / "src1")
-    picture = media.probe(src)
-    gen, out = single_sizes(picture["width"], picture["height"])
-    if job.get("workflow") in workflows.SIZES:  # полная H3: свой кадр, всегда вертикальный итог
+    if job.get("workflow") in workflows.TEXT_ONLY:  # текст в видео: картинки нет
         gen, out = workflows.SIZES[job["workflow"]], (config.OUT_W, config.OUT_H)
-    image = media.prepare_image(src, work / "start1.png", gen)
+        image = None
+    else:
+        src = _fetch_image(job, 1, work / "src1")
+        picture = media.probe(src)
+        gen, out = single_sizes(picture["width"], picture["height"])
+        if job.get("workflow") in workflows.SIZES:  # полная H3: свой кадр, всегда вертикальный итог
+            gen, out = workflows.SIZES[job["workflow"]], (config.OUT_W, config.OUT_H)
+        image = media.prepare_image(src, work / "start1.png", gen)
     seconds = job["part1"]["frames"] / config.FPS
     # воркфлоу с узлом длительности считает кадры из секунд: даём точные, а не округлённые вверх из задания
     clip, meta = _make_part(1, job, image, work, report, comfy, comfy_proc, size=gen, seconds=seconds)
@@ -345,16 +354,16 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
     expected = " ".join(ln["text"] for ln in job["lines"] if ln["part"] == n)
     name = job.get("workflow") or "fasth3"
     attempts = job.get("attempts") or config.MAX_ATTEMPTS
-    timeout = (config.H3I2V_TIMEOUT_MIN if name == "h3_i2v" else config.PART_TIMEOUT_MIN) * 60
+    timeout = (config.H3I2V_TIMEOUT_MIN if name in workflows.IMAGE_ONLY else config.PART_TIMEOUT_MIN) * 60
     image_name = None
     issues = []
     kind = "infra"
     for attempt in range(1, attempts + 1):
         report(stage=f"part{n}" if attempt == 1 else "retry", part=n, attempt=attempt)
-        seed = random.randint(1, 2**31 - 1)
+        seed = job["seed"] if attempt == 1 and "seed" in job else random.randint(1, 2**31 - 1)
         t_part = time.time()
         try:
-            if image_name is None:
+            if image_name is None and image is not None:
                 image_name = comfy.upload_image(image)
             wf, mapping = workflows.load(name)
             filled = workflows.fill(wf, mapping, prompt=part["prompt"], image=image_name,
@@ -387,6 +396,8 @@ def _make_part(n, job, image: Path, work: Path, report, comfy, comfy_proc, speec
                     "seconds": round(time.time() - t_part), "words": words}
             if name == "h3_i2v":
                 meta.update(workflow=name, source="image")
+            elif name == "h3_t2v":
+                meta.update(workflow=name, source="text")
             return clip, meta
         log.warning("часть %d, попытка %d — брак: %s", n, attempt, "; ".join(issues))
     raise JobError(f"часть {n} не прошла проверку за {attempts} попытки: {'; '.join(issues)}", kind=kind)

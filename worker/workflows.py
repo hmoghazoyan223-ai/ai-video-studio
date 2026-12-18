@@ -13,9 +13,10 @@ from pathlib import Path
 from . import config
 
 NAMES = ("fasth3",)                      # что можно загрузить через PUT /workflows
-STORY_WORKFLOWS = ("fasth3", "h3_i2v")   # что задание может выбрать полем workflow
-IMAGE_ONLY = ("h3_i2v",)                 # только из образа, не с тома
-SIZES = {"h3_i2v": (768, 1344)}          # кадр генерации воркфлоу; у остальных — GEN_W x GEN_H
+STORY_WORKFLOWS = ("fasth3", "h3_i2v", "h3_t2v")   # что задание может выбрать полем workflow
+IMAGE_ONLY = ("h3_i2v", "h3_t2v")                 # только из образа, не с тома
+TEXT_ONLY = ("h3_t2v",)                 # текст в видео: без стартовой картинки
+SIZES = {"h3_i2v": (768, 1344), "h3_t2v": (768, 1344)}          # кадр генерации воркфлоу; у остальных — GEN_W x GEN_H
 # загрузчики моделей: класс узла -> (поле с именем файла, папки ComfyUI; первая основная)
 LOADERS = {"UNETLoader": ("unet_name", ("diffusion_models", "unet")),
            "CLIPLoader": ("clip_name", ("text_encoders", "clip")),
@@ -111,7 +112,7 @@ def mapping_for(name: str, wf: dict) -> dict:
     override = path_for(f"{name}.nodes")
     if override:
         found.update(json.loads(override.read_text()))
-    missing = [k for k in ("prompt", "image") if k not in found]
+    missing = [k for k in (("prompt",) if name in TEXT_ONLY else ("prompt", "image")) if k not in found]
     if "frames" not in found and "duration" not in found:
         missing.append("frames/duration")
     if missing:
